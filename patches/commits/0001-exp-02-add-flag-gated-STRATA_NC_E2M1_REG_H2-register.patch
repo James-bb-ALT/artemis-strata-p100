@@ -1,0 +1,175 @@
+From 975ee8aa5b9dd0289480150ea28dae8839276418 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 03:43:06 -0300
+Subject: [PATCH 01/17] exp/02: add flag-gated STRATA_NC_E2M1_REG_H2
+ register-only E2M1->half2 decode
+
+---
+ src/nemochonk/nc_kernels.cu | 99 +++++++++++++++++++++++++++----------
+ 1 file changed, 73 insertions(+), 26 deletions(-)
+
+diff --git a/src/nemochonk/nc_kernels.cu b/src/nemochonk/nc_kernels.cu
+index cb225cb..e8b0026 100644
+--- a/src/nemochonk/nc_kernels.cu
++++ b/src/nemochonk/nc_kernels.cu
+@@ -3934,6 +3934,28 @@ static inline bool nc_gpu_sparse_w2_enabled() {
+     return env != 0 && current_device_sm() == 60;
+ }
+ 
++static inline bool nc_e2m1_reg_h2_enabled() {
++    static const int env = [] {
++        const char* v = std::getenv("STRATA_NC_E2M1_REG_H2");
++        return v ? std::atoi(v) : 0;
++    }();
++    return env != 0 && current_device_sm() == 60;
++}
++
++// Register-only branchless MXFP4 E2M1 byte -> __half2 (0 shared memory, 0 bank conflicts).
++// Places s at bits 15/31 and e1e0m at bits 11..9/27..25 = exact subnormal fp16 (2^-14 * E2M1),
++// then normalizes by exact 2^14 = 0x7400 (16384.0f) via single HMUL2.
++__device__ __forceinline__ __half2 reg_e2m1_byte_to_h2(uint32_t b) {
++    const uint32_t p = ((b & 0x08u) << 12) | ((b & 0x07u) << 9)
++                     | ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
++    __half2 h;
++    memcpy(&h, &p, 4);
++    const uint32_t sbits = 0x74007400u;
++    __half2 s2;
++    memcpy(&s2, &sbits, 4);
++    return __hmul2(h, s2);
++}
++
+ // Fast 256-entry shared-memory LUT for 2-nibble E2M1 -> __half2 (zero constant-cache serialization!)
+ __device__ __forceinline__ void init_e2m1_smem_lut(uint32_t* s_lut, int tid, int bdim) {
+     for (int i = tid; i < 256; i += bdim) {
+@@ -3951,7 +3973,7 @@ __device__ __forceinline__ __half2 lut_e2m1_byte(const uint32_t* s_lut, uint32_t
+ }
+ 
+ // sm_60 HFMA2 W1: caches CNT token inputs in __shared__ __half2, decodes MXFP4 via smem LUT, writes __half into inter_out
+-template <int CNT>
++template <int CNT, bool REG_E2M1 = false>
+ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_hfma2_sm60(
+     const __nv_bfloat16* __restrict__ latent_in,
+     const GpuExpertGroup* __restrict__ groups,
+@@ -3962,8 +3984,8 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_hfma2_sm60(
+     const GpuExpertGroup grp = groups[blockIdx.y];
+     const int cnt = grp.count;
+     const int L2 = latent_dim >> 1;
+-    __shared__ uint32_t s_lut[256];
+-    init_e2m1_smem_lut(s_lut, threadIdx.x, 128);
++    __shared__ uint32_t s_lut[REG_E2M1 ? 1 : 256];
++    if constexpr (!REG_E2M1) init_e2m1_smem_lut(s_lut, threadIdx.x, 128);
+     extern __shared__ __half2 s_x_h2[]; // CNT * L2 half2s
+     for (int m = 0; m < CNT; ++m) {
+         if (m < cnt) {
+@@ -3998,10 +4020,17 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_hfma2_sm60(
+         #pragma unroll
+         for (int u = 0; u < 4; ++u) {
+             uint32_t p = wwords[u];
+-            wh[u * 4 + 0] = lut_e2m1_byte(s_lut, p);
+-            wh[u * 4 + 1] = lut_e2m1_byte(s_lut, p >> 8);
+-            wh[u * 4 + 2] = lut_e2m1_byte(s_lut, p >> 16);
+-            wh[u * 4 + 3] = lut_e2m1_byte(s_lut, p >> 24);
++            if constexpr (REG_E2M1) {
++                wh[u * 4 + 0] = reg_e2m1_byte_to_h2(p);
++                wh[u * 4 + 1] = reg_e2m1_byte_to_h2(p >> 8);
++                wh[u * 4 + 2] = reg_e2m1_byte_to_h2(p >> 16);
++                wh[u * 4 + 3] = reg_e2m1_byte_to_h2(p >> 24);
++            } else {
++                wh[u * 4 + 0] = lut_e2m1_byte(s_lut, p);
++                wh[u * 4 + 1] = lut_e2m1_byte(s_lut, p >> 8);
++                wh[u * 4 + 2] = lut_e2m1_byte(s_lut, p >> 16);
++                wh[u * 4 + 3] = lut_e2m1_byte(s_lut, p >> 24);
++            }
+         }
+         const int x_base = blk << 4;
+         #pragma unroll
+@@ -4043,7 +4072,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w1_hfma2_sm60(
+ // sm_60 Coalesced Sparse Column-Major W2:
+ // grid = dim3(n_groups, latent_dim / 256, k_splits=8), blockDim = 64 (2 warps).
+ // 120+ CTAs across 56 SMs! Each CTA owns 256 output rows x 8 32-col blocks.
+-template <int CNT>
++template <int CNT, bool REG_E2M1 = false>
+ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_sparse_col_sm60(
+     const __half* __restrict__ inter_in,
+     const GpuExpertGroup* __restrict__ groups,
+@@ -4061,11 +4090,13 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_sparse_col_sm60(
+     const int b_beg = (blockIdx.z * n_blocks) / (int)gridDim.z;
+     const int b_end = ((blockIdx.z + 1) * n_blocks) / (int)gridDim.z;
+ 
+-    __shared__ uint32_t s_lut[256];
++    __shared__ uint32_t s_lut[REG_E2M1 ? 1 : 256];
+     __shared__ __half s_h[2][CNT][32];
+     __shared__ float s_red[2][256];
+-    init_e2m1_smem_lut(s_lut, threadIdx.x, 64);
+-    __syncthreads();
++    if constexpr (!REG_E2M1) {
++        init_e2m1_smem_lut(s_lut, threadIdx.x, 64);
++        __syncthreads();
++    }
+ 
+     float acc[CNT][8];
+     #pragma unroll
+@@ -4112,10 +4143,10 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_sparse_col_sm60(
+             m_union &= m_union - 1;
+             const int k_col = k0 + dk;
+             const uint32_t q = __ldg(reinterpret_cast<const uint32_t*>(w2_p + (int64_t)k_col * half_L + (r0 >> 1)) + lane);
+-            const __half2 w0 = lut_e2m1_byte(s_lut, q);
+-            const __half2 w1 = lut_e2m1_byte(s_lut, q >> 8);
+-            const __half2 w2 = lut_e2m1_byte(s_lut, q >> 16);
+-            const __half2 w3 = lut_e2m1_byte(s_lut, q >> 24);
++            const __half2 w0 = REG_E2M1 ? reg_e2m1_byte_to_h2(q)       : lut_e2m1_byte(s_lut, q);
++            const __half2 w1 = REG_E2M1 ? reg_e2m1_byte_to_h2(q >> 8)  : lut_e2m1_byte(s_lut, q >> 8);
++            const __half2 w2 = REG_E2M1 ? reg_e2m1_byte_to_h2(q >> 16) : lut_e2m1_byte(s_lut, q >> 16);
++            const __half2 w3 = REG_E2M1 ? reg_e2m1_byte_to_h2(q >> 24) : lut_e2m1_byte(s_lut, q >> 24);
+             #pragma unroll
+             for (int m = 0; m < CNT; ++m) {
+                 if (m >= cnt) break;
+@@ -4188,18 +4219,34 @@ void nc_mxfp4_experts_gpu_grouped(
+         dim3 g2(n_groups, latent_dim / 256, k_splits);
+         __half* inter_h = reinterpret_cast<__half*>(inter_scratch);
+         const float inv_clamp = 1.0f / clamp_scale;
+-        if (cnt_use == 1) {
+-            k_mxfp4_w1_hfma2_sm60<1><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
+-            k_mxfp4_w2_sparse_col_sm60<1><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
+-        } else if (cnt_use == 2) {
+-            k_mxfp4_w1_hfma2_sm60<2><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
+-            k_mxfp4_w2_sparse_col_sm60<2><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
+-        } else if (cnt_use == 4) {
+-            k_mxfp4_w1_hfma2_sm60<4><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
+-            k_mxfp4_w2_sparse_col_sm60<4><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++        if (nc_e2m1_reg_h2_enabled()) {
++            if (cnt_use == 1) {
++                k_mxfp4_w1_hfma2_sm60<1, true><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<1, true><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            } else if (cnt_use == 2) {
++                k_mxfp4_w1_hfma2_sm60<2, true><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<2, true><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            } else if (cnt_use == 4) {
++                k_mxfp4_w1_hfma2_sm60<4, true><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<4, true><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            } else {
++                k_mxfp4_w1_hfma2_sm60<8, true><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<8, true><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            }
+         } else {
+-            k_mxfp4_w1_hfma2_sm60<8><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
+-            k_mxfp4_w2_sparse_col_sm60<8><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            if (cnt_use == 1) {
++                k_mxfp4_w1_hfma2_sm60<1, false><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<1, false><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            } else if (cnt_use == 2) {
++                k_mxfp4_w1_hfma2_sm60<2, false><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<2, false><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            } else if (cnt_use == 4) {
++                k_mxfp4_w1_hfma2_sm60<4, false><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<4, false><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            } else {
++                k_mxfp4_w1_hfma2_sm60<8, false><<<g1, 128, smem_w1, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_h, inter_dim, latent_dim, clamp_scale, inv_clamp);
++                k_mxfp4_w2_sparse_col_sm60<8, false><<<g2, 64, 0, stream>>>(inter_h, d_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim);
++            }
+         }
+         return;
+     }
+-- 
+2.43.0
+

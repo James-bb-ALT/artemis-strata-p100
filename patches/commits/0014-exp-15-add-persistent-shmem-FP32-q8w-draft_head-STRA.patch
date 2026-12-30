@@ -1,0 +1,120 @@
+From eefac48acf9629c3164f81dc2543fe4ee90e622a Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 14:05:10 -0300
+Subject: [PATCH 14/17] exp/15: add persistent shmem FP32 q8w draft_head
+ (STRATA_NC_DRAFT_HEAD_PERS=N)
+
+---
+ src/nemochonk/nc_kquant_kernels.cu | 90 ++++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/src/nemochonk/nc_kquant_kernels.cu b/src/nemochonk/nc_kquant_kernels.cu
+index 98299a9..e6ea58c 100644
+--- a/src/nemochonk/nc_kquant_kernels.cu
++++ b/src/nemochonk/nc_kquant_kernels.cu
+@@ -3153,12 +3153,102 @@ k_q8p_gemv_indexed_t(const __nv_bfloat16* __restrict__ A,
+ // Public Host Dispatch API
+ // ============================================================================
+ 
++// Persistent shared-memory x FP32 q8w indexed Q8_P GEMV for draft_head (STRATA_NC_DRAFT_HEAD_PERS=N)
++template <int RPW>
++__global__ void __launch_bounds__(256, 2)
++k_q8p_mvTg_indexed_m1(const __nv_bfloat16* __restrict__ A,
++                      const int8_t* __restrict__ Q,
++                      const uint16_t* __restrict__ S,
++                      const int32_t* __restrict__ row_ids,
++                      int N_sub, float* __restrict__ C, int K) {
++    extern __shared__ float xs[];
++    float4* xs4 = reinterpret_cast<float4*>(xs);
++    const int lane = threadIdx.x & 31;
++    const int nc16 = K >> 4;
++    const int nc4  = K >> 2;
++    const int nb   = K >> 5;
++    for (int j = threadIdx.x; j < nc4; j += blockDim.x) {
++        const int c = j >> 2;
++        const int i = j & 3;
++        const uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (j << 2)));
++        const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
++        xs4[i * nc16 + c] = make_float4(kq_bf16_to_f32(ab[0]), kq_bf16_to_f32(ab[1]),
++                                        kq_bf16_to_f32(ab[2]), kq_bf16_to_f32(ab[3]));
++    }
++    __syncthreads();
++    const int n_warps = blockDim.x >> 5;
++    for (int g = threadIdx.x >> 5; ; g += n_warps) {
++        const int idx0 = (g * gridDim.x + blockIdx.x) * RPW;
++        if (idx0 >= N_sub) return;
++        int rows[RPW];
++        const uint4* w[RPW];
++        const uint16_t* sc[RPW];
++        float acc[RPW];
++        #pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++            const int idx = idx0 + r;
++            const int row = (idx < N_sub) ? __ldg(row_ids + idx) : -1;
++            rows[r] = row;
++            w[r]  = (row >= 0) ? reinterpret_cast<const uint4*>(Q + (size_t)row * K) : nullptr;
++            sc[r] = (row >= 0) ? (S + (size_t)row * nb) : nullptr;
++            acc[r] = 0.0f;
++        }
++        for (int c = lane; c < nc16; c += 32) {
++            uint4 q[RPW];
++            float e[RPW], f[RPW];
++            #pragma unroll
++            for (int r = 0; r < RPW; ++r) {
++                if (w[r]) {
++                    q[r] = __ldg(w[r] + c);
++                    const float d = __half2float(__ushort_as_half(__ldg(sc[r] + (c >> 1))));
++                    e[r] = d * 0.00390625f;
++                    f[r] = d * -32896.0f;
++                } else {
++                    q[r] = make_uint4(0u, 0u, 0u, 0u);
++                    e[r] = 0.0f; f[r] = 0.0f;
++                }
++            }
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const float4 xx = xs4[i * nc16 + c];
++                #pragma unroll
++                for (int r = 0; r < RPW; ++r) {
++                    const uint32_t a = (i == 0 ? q[r].x : i == 1 ? q[r].y : i == 2 ? q[r].z : q[r].w) ^ 0x80808080u;
++                    acc[r] = fmaf(sp_q8w(a, 0, e[r], f[r]), xx.x, acc[r]);
++                    acc[r] = fmaf(sp_q8w(a, 1, e[r], f[r]), xx.y, acc[r]);
++                    acc[r] = fmaf(sp_q8w(a, 2, e[r], f[r]), xx.z, acc[r]);
++                    acc[r] = fmaf(sp_q8w(a, 3, e[r], f[r]), xx.w, acc[r]);
++                }
++            }
++        }
++        #pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++            float v = acc[r];
++            #pragma unroll
++            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
++            if (lane == 0 && idx0 + r < N_sub) C[idx0 + r] = v;
++        }
++    }
++}
++
+ void nc_q8p_indexed_linear_f32(const __nv_bfloat16* A, const NcLinearWeight& W,
+                                const int32_t* d_row_ids, int N_sub, float* C,
+                                int M, cudaStream_t stream) {
+     if (M <= 0 || N_sub <= 0 || W.qtype != NcQuantType::Q8_P) return;
+     const int8_t* qs_base = reinterpret_cast<const int8_t*>(W.raw);
+     const uint16_t* d_base = reinterpret_cast<const uint16_t*>(W.raw + nc_q8p_qs_bytes(W.N, W.K));
++    static const int dh_pers = [] {
++        const char* v = std::getenv("STRATA_NC_DRAFT_HEAD_PERS");
++        return v ? std::atoi(v) : 0;
++    }();
++    if (dh_pers > 0 && M == 1 && (W.K & 31) == 0) {
++        const size_t sh_bytes = (size_t)W.K * sizeof(float);
++        if (sh_bytes <= 48u * 1024u) {
++            const int grid = 56 * dh_pers;
++            k_q8p_mvTg_indexed_m1<4><<<grid, 256, sh_bytes, stream>>>(A, qs_base, d_base, d_row_ids, N_sub, C, W.K);
++            return;
++        }
++    }
+     const int grid = (N_sub + 7) / 8;
+     for (int m = 0; m < M; m += 8) {
+         const int mc = (M - m < 8) ? (M - m) : 8;
+-- 
+2.43.0
+

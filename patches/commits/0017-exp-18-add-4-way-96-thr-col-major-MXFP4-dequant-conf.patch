@@ -1,0 +1,98 @@
+From 15eedb0723c30830a485314680820cda6ae8849d Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 17:17:45 -0300
+Subject: [PATCH 17/17] exp/18: add 4-way 96-thr col-major MXFP4 dequant +
+ configurable DSA K_TILE
+
+---
+ src/nemochonk/nc_kernels.cu | 58 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/src/nemochonk/nc_kernels.cu b/src/nemochonk/nc_kernels.cu
+index a279343..63c4245 100644
+--- a/src/nemochonk/nc_kernels.cu
++++ b/src/nemochonk/nc_kernels.cu
+@@ -3030,7 +3030,11 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+     }();
+     int max_kv = pos_start + T;
+     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+-    const int K_TILE = 4096;
++    static const int K_TILE = [] {
++        const char* v = std::getenv("STRATA_NC_DSA_KTILE");
++        int k = v ? std::atoi(v) : 4096;
++        return (k >= 1024 && k <= 32768) ? k : 4096;
++    }();
+     const size_t q_halfs = (size_t)T * idx_heads * idx_dim;
+     const size_t k_halfs = (size_t)K_TILE * idx_dim;
+     const size_t d_halfs = (size_t)K_TILE * T * idx_heads;
+@@ -4614,6 +4618,45 @@ __global__ void __launch_bounds__(128, 8) k_mxfp4_col_dequant_f16(
+     }
+ }
+ 
++
++// Prefill-only optimized column-major MXFP4 dequant:
++// grid = dim3(4, I/32), blockDim = 96 (for L=768 -> 0 idle threads vs 32 idle threads in old 128-thr kernel!)
++// 4x more CTAs (512 vs 128) hide HBM2 write latency cleanly; exact same FP16 output bits!
++__global__ void __launch_bounds__(96, 8) k_mxfp4_col_dequant_f16_x4(
++    const uint8_t* __restrict__ packed,
++    const uint8_t* __restrict__ scale,
++    __half* __restrict__ dst,
++    int L, int I) {
++    const int b  = blockIdx.y;
++    const int sub = blockIdx.x; // 0..3 -> 8 rows each
++    const int k0 = (b << 5) + (sub << 3);
++    if (k0 >= I) return;
++    const int L8 = L >> 3;
++    const uint8_t* src_s = scale + (int64_t)b * L;
++    const int half_L = L >> 1;
++    const int k_end = (k0 + 8 <= I) ? 8 : (I - k0);
++    for (int i = threadIdx.x; i < L8; i += blockDim.x) {
++        const int r = i << 3;
++        const __half2 s0 = __halves2half2(__float2half(d_e8m0_to_f32(__ldg(src_s + r + 0))), __float2half(d_e8m0_to_f32(__ldg(src_s + r + 1))));
++        const __half2 s1 = __halves2half2(__float2half(d_e8m0_to_f32(__ldg(src_s + r + 2))), __float2half(d_e8m0_to_f32(__ldg(src_s + r + 3))));
++        const __half2 s2 = __halves2half2(__float2half(d_e8m0_to_f32(__ldg(src_s + r + 4))), __float2half(d_e8m0_to_f32(__ldg(src_s + r + 5))));
++        const __half2 s3 = __halves2half2(__float2half(d_e8m0_to_f32(__ldg(src_s + r + 6))), __float2half(d_e8m0_to_f32(__ldg(src_s + r + 7))));
++        #pragma unroll
++        for (int ko = 0; ko < k_end; ++ko) {
++            const int k = k0 + ko;
++            const uint32_t p = __ldg(reinterpret_cast<const uint32_t*>(packed + (int64_t)k * half_L) + i);
++            const __half2 h0 = __hmul2(d_e2m1_byte_to_h2(p),       s0);
++            const __half2 h1 = __hmul2(d_e2m1_byte_to_h2(p >> 8),  s1);
++            const __half2 h2 = __hmul2(d_e2m1_byte_to_h2(p >> 16), s2);
++            const __half2 h3 = __hmul2(d_e2m1_byte_to_h2(p >> 24), s3);
++            uint4 out4;
++            memcpy(&out4.x, &h0, 4); memcpy(&out4.y, &h1, 4);
++            memcpy(&out4.z, &h2, 4); memcpy(&out4.w, &h3, 4);
++            reinterpret_cast<uint4*>(dst + (int64_t)k * L)[i] = out4;
++        }
++    }
++}
++
+ __global__ void __launch_bounds__(256, 4) k_mxfp4_gather_bf16_to_f16(
+     const __nv_bfloat16* __restrict__ latent_in,
+     const int32_t* __restrict__ tok_ids,
+@@ -4727,10 +4770,19 @@ void nc_mxfp4_experts_gpu_hgemm_batches(
+         k_mxfp4_dequant_f16<<<(int)((w1_blocks + 255) / 256), 256, 0, st>>>(
+             b.w1_packed, b.w1_scale, dst, w1_blocks);
+     };
++    static const int col_deq_opt = [] {
++        const char* v = std::getenv("STRATA_NC_COL_DEQ_OPT");
++        return v ? std::atoi(v) : 0;
++    }();
+     auto launch_w2_deq = [&](const GpuExpertGemmBatch& b, __half* dst, cudaStream_t st) {
+         if (w2_col_major) {
+-            k_mxfp4_col_dequant_f16<<<dim3(1, (inter_dim + 31) >> 5), 128, 0, st>>>(
+-                b.w2_packed, b.w2_scale, dst, latent_dim, inter_dim);
++            if (col_deq_opt != 0 && latent_dim == 768) {
++                k_mxfp4_col_dequant_f16_x4<<<dim3(4, (inter_dim + 31) >> 5), 96, 0, st>>>(
++                    b.w2_packed, b.w2_scale, dst, latent_dim, inter_dim);
++            } else {
++                k_mxfp4_col_dequant_f16<<<dim3(1, (inter_dim + 31) >> 5), 128, 0, st>>>(
++                    b.w2_packed, b.w2_scale, dst, latent_dim, inter_dim);
++            }
+         } else {
+             k_mxfp4_dequant_f16<<<(int)((w2_blocks + 255) / 256), 256, 0, st>>>(
+                 b.w2_packed, b.w2_scale, dst, w2_blocks);
+-- 
+2.43.0
+

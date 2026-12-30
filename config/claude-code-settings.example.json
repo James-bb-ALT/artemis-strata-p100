@@ -1,0 +1,14 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://<SERVER_IP>:4000",
+    "ANTHROPIC_MODEL": "mistral-nano",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "mistral-nano",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "mistral-nano",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "dory-worker",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "dory-worker",
+    "ENABLE_TOOL_SEARCH": "auto",
+    "ANTHROPIC_AUTH_TOKEN": "<LITELLM_API_KEY>",
+    "ANTHROPIC_API_KEY": "",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}

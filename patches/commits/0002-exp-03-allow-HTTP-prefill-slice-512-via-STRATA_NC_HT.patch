@@ -1,0 +1,30 @@
+From a65d3d9635be2c18c667fccb6e5c825edd22eeb5 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 10:09:24 -0300
+Subject: [PATCH 02/17] exp/03: allow HTTP prefill slice > 512 via
+ STRATA_NC_HTTP_SLICE / opts.max_chunk
+
+---
+ src/nemochonk/nc_http_server.hpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/nemochonk/nc_http_server.hpp b/src/nemochonk/nc_http_server.hpp
+index 1d42f97..383feac 100644
+--- a/src/nemochonk/nc_http_server.hpp
++++ b/src/nemochonk/nc_http_server.hpp
+@@ -1313,7 +1313,11 @@ document.getElementById('send').addEventListener('click',send);
+         auto t_pp0 = std::chrono::steady_clock::now();
+ 
+         auto forward_sliced = [&](const int* ids, int n, bool last_segment) -> bool {
+-            const int SLICE = 512;
++            static const int env_slice = [] {
++                const char* v = std::getenv("STRATA_NC_HTTP_SLICE");
++                return v ? std::atoi(v) : 0;
++            }();
++            const int SLICE = (env_slice > 0) ? env_slice : std::max(512, opts.max_chunk);
+             for (int off = 0; off < n; ) {
+                 const int cur = std::min(SLICE, n - off);
+                 const bool seg_last = last_segment && (off + cur == n);
+-- 
+2.43.0
+

@@ -1,0 +1,153 @@
+From 71020145bdeed036bf337b4e0afea6d8973a38e2 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 17:00:52 -0300
+Subject: [PATCH 16/17] exp/17: add prefill-only HGEMM DSA indexer + optional
+ hist11 top-k (STRATA_NC_DSA_HGEMM/HIST11)
+
+---
+ src/nemochonk/nc_engine.cu   |  5 ++-
+ src/nemochonk/nc_kernels.cu  | 84 ++++++++++++++++++++++++++++++++++--
+ src/nemochonk/nc_kernels.cuh |  3 +-
+ 3 files changed, 87 insertions(+), 5 deletions(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index 8403beb..09e644c 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -3030,7 +3030,10 @@ struct NcEngine::Impl {
+                                 g.d_idx_scores,
+                                 g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
+                                 pos_sp + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
+-                                g.stream, g.d_idx_topk_scratch);
++                                g.stream, g.d_idx_topk_scratch,
++                                (g.sm_version == 60 && tc >= 16) ? g.cublas : nullptr,
++                                (g.sm_version == 60 && tc >= 16) ? g.d_fp8_deq : nullptr,
++                                (g.sm_version == 60 && tc >= 16) ? (g.fp8_deq_elems * sizeof(__nv_bfloat16)) : 0);
+         }
+         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T_sp == 1 && cfg.dsa_topk >= 512);
+         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
+diff --git a/src/nemochonk/nc_kernels.cu b/src/nemochonk/nc_kernels.cu
+index df8073e..a279343 100644
+--- a/src/nemochonk/nc_kernels.cu
++++ b/src/nemochonk/nc_kernels.cu
+@@ -2970,14 +2970,92 @@ k_dsa_indexer_scores_vec_multi(const __nv_bfloat16* __restrict__ q_idx,
+     }
+ }
+ 
++
++// Prefill-only HGEMM DSA Lightning Indexer helpers (T >= 16, zero extra VRAM via d_fp8_deq)
++__global__ void k_dsa_bf16_to_f16(const __nv_bfloat16* __restrict__ src, __half* __restrict__ dst, int64_t n) {
++    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t n8 = n >> 3;
++    if (idx < n8) {
++        const uint4 v = __ldg(reinterpret_cast<const uint4*>(src) + idx);
++        const float2 f0 = nc_bf162_to_f32x2_dev(v.x);
++        const float2 f1 = nc_bf162_to_f32x2_dev(v.y);
++        const float2 f2 = nc_bf162_to_f32x2_dev(v.z);
++        const float2 f3 = nc_bf162_to_f32x2_dev(v.w);
++        __half2 h0 = __floats2half2_rn(f0.x, f0.y);
++        __half2 h1 = __floats2half2_rn(f1.x, f1.y);
++        __half2 h2 = __floats2half2_rn(f2.x, f2.y);
++        __half2 h3 = __floats2half2_rn(f3.x, f3.y);
++        uint4 o;
++        memcpy(&o.x, &h0, 4); memcpy(&o.y, &h1, 4);
++        memcpy(&o.z, &h2, 4); memcpy(&o.w, &h3, 4);
++        reinterpret_cast<uint4*>(dst)[idx] = o;
++    }
++}
++
++__global__ void __launch_bounds__(256, 4)
++k_dsa_reduce_hgemm_scores(const __half* __restrict__ dots_f16,
++                          const __nv_bfloat16* __restrict__ w_idx,
++                          float* __restrict__ scores,
++                          int k0, int kt, int T, int idx_heads,
++                          int pos_start, int score_stride, float w_scale) {
++    const int j = blockIdx.x * blockDim.x + threadIdx.x;
++    const int t = blockIdx.y;
++    if (j >= kt || t >= T) return;
++    const int kv_pos = k0 + j;
++    if (kv_pos > pos_start + t) return;
++    const __nv_bfloat16* wt = w_idx + (int64_t)t * idx_heads;
++    const int64_t row_base = (int64_t)t * idx_heads * kt + j;
++    float sum = 0.0f;
++    for (int h = 0; h < idx_heads; ++h) {
++        const float d = __half2float(__ldg(dots_f16 + row_base + (int64_t)h * kt));
++        const float w = nc_bf16_to_f32_dev(__ldg(wt + h)) * w_scale;
++        sum = fmaf(w, fmaxf(0.0f, d), sum);
++    }
++    scores[(int64_t)t * score_stride + kv_pos] = sum;
++}
++
+ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                          const __nv_bfloat16* idx_k_cache,
+                          float* score_scratch, int32_t* topk_out,
+                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
+-                         cudaStream_t stream, uint32_t* topk_scratch) {
++                         cudaStream_t stream, uint32_t* topk_scratch,
++                         cublasHandle_t cublas, void* hgemm_scratch, size_t hgemm_scratch_bytes) {
++    static const int dsa_hgemm_env = [] {
++        const char* v = std::getenv("STRATA_NC_DSA_HGEMM");
++        return v ? std::atoi(v) : 0;
++    }();
++    static const int dsa_hist11_env = [] {
++        const char* v = std::getenv("STRATA_NC_DSA_HIST11");
++        return v ? std::atoi(v) : 0;
++    }();
+     int max_kv = pos_start + T;
+     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+-    if (T >= 2 && idx_heads <= 8) {
++    const int K_TILE = 4096;
++    const size_t q_halfs = (size_t)T * idx_heads * idx_dim;
++    const size_t k_halfs = (size_t)K_TILE * idx_dim;
++    const size_t d_halfs = (size_t)K_TILE * T * idx_heads;
++    const bool use_hgemm = (dsa_hgemm_env != 0 && T >= 16 && idx_heads <= 8 && idx_dim == 128 &&
++                            max_kv >= 4096 && cublas != nullptr && hgemm_scratch != nullptr &&
++                            hgemm_scratch_bytes >= (q_halfs + k_halfs + d_halfs) * sizeof(__half));
++    if (use_hgemm) {
++        cublasSetStream(cublas, stream);
++        __half* q_f16    = reinterpret_cast<__half*>(hgemm_scratch);
++        __half* k_f16    = q_f16 + q_halfs;
++        __half* dots_f16 = k_f16 + k_halfs;
++        k_dsa_bf16_to_f16<<<(int)((q_halfs / 8 + 255) / 256), 256, 0, stream>>>(q_idx, q_f16, (int64_t)q_halfs);
++        const __half ha1 = __float2half(1.0f), hb0 = __float2half(0.0f);
++        for (int k0 = 0; k0 < max_kv; k0 += K_TILE) {
++            const int kt = std::min(K_TILE, max_kv - k0);
++            const int64_t kn = (int64_t)kt * idx_dim;
++            k_dsa_bf16_to_f16<<<(int)((kn / 8 + 255) / 256), 256, 0, stream>>>(
++                idx_k_cache + (int64_t)k0 * idx_dim, k_f16, kn);
++            cublasHgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N, kt, T * idx_heads, idx_dim,
++                        &ha1, k_f16, idx_dim, q_f16, idx_dim, &hb0, dots_f16, kt);
++            dim3 g_red((kt + 255) / 256, T);
++            k_dsa_reduce_hgemm_scores<<<g_red, 256, 0, stream>>>(
++                dots_f16, w_idx, score_scratch, k0, kt, T, idx_heads, pos_start, max_kv, w_scale);
++        }
++    } else if (T >= 2 && idx_heads <= 8) {
+         for (int t0 = 0; t0 < T; t0 += 8) {
+             const int tc = (T - t0 < 8) ? (T - t0) : 8;
+             const __nv_bfloat16* q_t = q_idx + (int64_t)t0 * idx_heads * idx_dim;
+@@ -3002,7 +3080,7 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
+     }
+ 
+-    if (T <= 16 && max_kv > 4096 && max_kv > topk && topk_scratch != nullptr) {
++    if ((T <= 16 || (dsa_hist11_env != 0 && max_kv > 8192)) && max_kv > 4096 && max_kv > topk && topk_scratch != nullptr) {
+         uint32_t* g_hist = topk_scratch;
+         uint32_t* g_meta = topk_scratch + 2048;
+         uint32_t* g_cand = topk_scratch + 2052;
+diff --git a/src/nemochonk/nc_kernels.cuh b/src/nemochonk/nc_kernels.cuh
+index 2276db7..4739686 100644
+--- a/src/nemochonk/nc_kernels.cuh
++++ b/src/nemochonk/nc_kernels.cuh
+@@ -227,7 +227,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                          const __nv_bfloat16* idx_k_cache,
+                          float* score_scratch, int32_t* topk_out,
+                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
+-                         cudaStream_t stream, uint32_t* topk_scratch = nullptr);
++                         cudaStream_t stream, uint32_t* topk_scratch = nullptr,
++                         cublasHandle_t cublas = nullptr, void* hgemm_scratch = nullptr, size_t hgemm_scratch_bytes = 0);
+ 
+ void nc_mqa_attention(const __nv_bfloat16* q,
+                       const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+-- 
+2.43.0
+

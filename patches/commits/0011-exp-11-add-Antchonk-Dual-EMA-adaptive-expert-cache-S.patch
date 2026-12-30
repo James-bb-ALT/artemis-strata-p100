@@ -1,0 +1,164 @@
+From 6cfda268e6b6eb252d12d68e24c75deefbf91a0e Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 13:10:10 -0300
+Subject: [PATCH 11/17] exp/11: add Antchonk Dual-EMA adaptive expert cache
+ (STRATA_NC_DUAL_EMA=1, 100% lossless)
+
+---
+ src/nemochonk/nc_engine.cu | 91 +++++++++++++++++++++++++++++++++-----
+ 1 file changed, 80 insertions(+), 11 deletions(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index e953577..8403beb 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -218,6 +218,8 @@ struct MoeLayerWeights {
+     std::vector<uint64_t> slot_last_use;
+     std::vector<uint32_t> expert_hits;
+     std::vector<uint64_t> profile_hits;
++    std::vector<float> ema_s;
++    std::vector<float> ema_l;
+     uint64_t lru_clock = 0;
+ 
+     // Async copy_stream LRU promotion state (zero g.stream stall; batches up to 6 hot experts/prefill chunk!)
+@@ -3281,6 +3283,47 @@ struct NcEngine::Impl {
+         const int32_t* h_tids = single_d2h ? reinterpret_cast<const int32_t*>(g.h_router_d2h) : g.h_topk_ids;
+         const float*   h_twts = single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + d2h_stride) : g.h_topk_wts;
+         const float*   h_latf = single_d2h ? reinterpret_cast<const float*>(g.h_router_d2h + 2u * d2h_stride) : g.h_latent_in;
++        static const bool dual_ema_on = [] {
++            const char* v = std::getenv("STRATA_NC_DUAL_EMA");
++            return v ? (std::atoi(v) != 0) : false;
++        }();
++        static const float ema_hyst = [] {
++            const char* v = std::getenv("STRATA_NC_EMA_HYST");
++            return v ? std::strtof(v, nullptr) : 1.15f;
++        }();
++        static const float ema_pin_frac = [] {
++            const char* v = std::getenv("STRATA_NC_EMA_PIN_FRAC");
++            return v ? std::strtof(v, nullptr) : 0.0f;
++        }();
++        if (dual_ema_on && m.vram_slots > 0 && E > 0) {
++            if ((int)m.ema_s.size() != E) {
++                m.ema_s.assign((size_t)E, 0.0f);
++                m.ema_l.assign((size_t)E, 0.0f);
++                // Seed from profile_hits if available (gentle warm-start scaled to steady-state magnitude)
++                uint64_t mx = 0;
++                for (int e = 0; e < E && e < (int)m.profile_hits.size(); ++e) mx = std::max(mx, m.profile_hits[(size_t)e]);
++                if (mx > 0) {
++                    const float sc = 1.0f / (float)mx;
++                    for (int e = 0; e < E && e < (int)m.profile_hits.size(); ++e) {
++                        const float v = (float)m.profile_hits[(size_t)e] * sc;
++                        m.ema_s[(size_t)e] = v * 0.5f;
++                        m.ema_l[(size_t)e] = v * 4.0f;
++                    }
++                }
++            }
++            const float ds = std::pow(0.5f, (float)T / 64.0f);
++            const float dl = std::pow(0.5f, (float)T / 600.0f);
++            for (int e = 0; e < E; ++e) { m.ema_s[(size_t)e] *= ds; m.ema_l[(size_t)e] *= dl; }
++            for (int t = 0; t < T; ++t) {
++                for (int k = 0; k < K; ++k) {
++                    const int e = h_tids[(size_t)t * K + k];
++                    if (e >= 0 && e < E) {
++                        m.ema_s[(size_t)e] += 1.0f;
++                        m.ema_l[(size_t)e] += 1.0f;
++                    }
++                }
++            }
++        }
+ 
+         if (!plan.use_grouped_gpu) {
+             int gcnt = 0;
+@@ -3363,7 +3406,7 @@ struct NcEngine::Impl {
+                     plan.cpu_groups.push_back(cg);
+                     if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
+                         (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT) &&
+-                        (int)m.expert_hits[(size_t)e] >= promote_thresh) {
++                        (dual_ema_on || (int)m.expert_hits[(size_t)e] >= promote_thresh)) {
+                         plan.promote_candidates.push_back(e);
+                     }
+                 }
+@@ -3435,8 +3478,11 @@ struct NcEngine::Impl {
+                     if (!cpu_buckets[(size_t)e].empty() && m.expert_to_slot[(size_t)e] < 0 &&
+                         (m.peer_expert_to_slot.empty() || m.peer_expert_to_slot[(size_t)e] < 0) &&
+                         (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT) &&
+-                        m.expert_hits[(size_t)e] >= min_h) {
+-                        hot.push_back({m.expert_hits[(size_t)e], e});
++                        (dual_ema_on || m.expert_hits[(size_t)e] >= min_h)) {
++                        const uint32_t sc = (dual_ema_on && (int)m.ema_s.size() == E)
++                            ? (uint32_t)std::lround((m.ema_s[(size_t)e] + 0.5f * m.ema_l[(size_t)e]) * 1000.0f)
++                            : m.expert_hits[(size_t)e];
++                        hot.push_back({sc, e});
+                     }
+                 }
+                 if ((int)hot.size() > max_cands) {
+@@ -4023,35 +4069,58 @@ struct NcEngine::Impl {
+             PromoWorker::Job job;
+             job.done_ev = m.promo_ev;
+             job.flag = &m.promo_submitted;
++            static const bool dual_ema_on_p = [] {
++                const char* v = std::getenv("STRATA_NC_DUAL_EMA");
++                return v ? (std::atoi(v) != 0) : false;
++            }();
++            static const float ema_hyst_p = [] {
++                const char* v = std::getenv("STRATA_NC_EMA_HYST");
++                return v ? std::strtof(v, nullptr) : 1.15f;
++            }();
++            static const float ema_pin_frac_p = [] {
++                const char* v = std::getenv("STRATA_NC_EMA_PIN_FRAC");
++                return v ? std::strtof(v, nullptr) : 0.0f;
++            }();
+             static const float hot_pin_frac = [] {
+                 const char* v = std::getenv("STRATA_NC_HOT_PIN_FRAC");
+                 return v ? std::strtof(v, nullptr) : 0.60f;
+             }();
+-            const int pin_slots = !eprof_counts.empty()
+-                ? std::clamp((int)std::lround((double)m.vram_slots * (double)hot_pin_frac), 0, std::max(0, m.vram_slots - 8))
++            const float eff_pin = dual_ema_on_p ? ema_pin_frac_p : hot_pin_frac;
++            const int pin_slots = (!eprof_counts.empty() && eff_pin > 0.0f)
++                ? std::clamp((int)std::lround((double)m.vram_slots * (double)eff_pin), 0, std::max(0, m.vram_slots - 8))
+                 : 0;
++            const bool use_ema_evict = dual_ema_on_p && !m.ema_s.empty();
++            auto ema_score = [&](int eid) -> float {
++                return (eid >= 0 && eid < (int)m.ema_s.size()) ? (m.ema_s[(size_t)eid] + 0.5f * m.ema_l[(size_t)eid]) : 0.0f;
++            };
+             int launched = 0;
+             for (int ci = 0; ci < max_b; ++ci) {
+                 int cand = plan.promote_candidates[(size_t)ci];
+                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
+                 int victim_slot = -1;
+                 uint64_t best_ts = UINT64_MAX;
++                float best_sc = 1e30f;
+                 for (int sl = pin_slots; sl < m.vram_slots; ++sl) {
+                     if (m.slot_to_expert[(size_t)sl] < 0) {
+                         bool already_claimed = false;
+                         for (int pi = 0; pi < launched; ++pi) {
+                             if (m.promo_slots[pi] == sl) { already_claimed = true; break; }
+                         }
+-                        if (!already_claimed) { victim_slot = sl; break; }
++                        if (!already_claimed) { victim_slot = sl; best_sc = -1.0f; break; }
+                     }
+-                    if (m.slot_to_expert[(size_t)sl] >= 0 &&
+-                        m.slot_last_use[(size_t)sl] <= safe_ts_cap &&
+-                        m.slot_last_use[(size_t)sl] < best_ts) {
+-                        best_ts = m.slot_last_use[(size_t)sl];
+-                        victim_slot = sl;
++                    const int cur_e = m.slot_to_expert[(size_t)sl];
++                    if (cur_e >= 0 && m.slot_last_use[(size_t)sl] <= safe_ts_cap) {
++                        if (use_ema_evict) {
++                            const float sc = ema_score(cur_e);
++                            if (sc < best_sc) { best_sc = sc; victim_slot = sl; }
++                        } else if (m.slot_last_use[(size_t)sl] < best_ts) {
++                            best_ts = m.slot_last_use[(size_t)sl];
++                            victim_slot = sl;
++                        }
+                     }
+                 }
+                 if (victim_slot < 0) break;
++                if (use_ema_evict && best_sc >= 0.0f && ema_score(cand) <= ema_hyst_p * best_sc) continue;
+                 int old_e = m.slot_to_expert[(size_t)victim_slot];
+                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
+                 m.slot_to_expert[(size_t)victim_slot] = -1;
+-- 
+2.43.0
+

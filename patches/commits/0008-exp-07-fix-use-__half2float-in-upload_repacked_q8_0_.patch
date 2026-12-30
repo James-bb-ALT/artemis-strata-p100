@@ -1,0 +1,26 @@
+From fd75e1076d196da7347b340ac341651543af5007 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 11:23:09 -0300
+Subject: [PATCH 08/17] exp/07 fix: use __half2float in
+ upload_repacked_q8_0_to_q4p col_major path
+
+---
+ src/nemochonk/nc_engine.cu | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index dd9ac41..8f46c01 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -2041,7 +2041,7 @@ struct NcEngine::Impl {
+                 for (int b = 0; b < nb_k; ++b) {
+                     const uint8_t* blk = srow + (size_t)b * 34u;
+                     uint16_t dh; std::memcpy(&dh, blk, 2);
+-                    const float d8 = host_fp16_to_f32(dh);
++                    const float d8 = __half2float(*reinterpret_cast<const __half*>(&dh));
+                     const int8_t* qs8 = reinterpret_cast<const int8_t*>(blk + 2);
+                     for (int j = 0; j < 32; ++j) mat[(size_t)r * K + b * 32 + j] = d8 * (float)qs8[j];
+                 }
+-- 
+2.43.0
+

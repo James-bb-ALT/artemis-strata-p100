@@ -1,0 +1,122 @@
+From 41b066bb6866cfb38833a0aefd65f47f46785b32 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 12:52:36 -0300
+Subject: [PATCH 10/17] exp/10: add draft-only STRATA_NC_MTP_TOPK and
+ STRATA_NC_MTP_SLOTS (100% lossless target)
+
+---
+ src/nemochonk/nc_engine.cu | 55 +++++++++++++++++++++++++++++---------
+ 1 file changed, 43 insertions(+), 12 deletions(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index ecd4dd8..e953577 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -4098,11 +4098,19 @@ struct NcEngine::Impl {
+         cudaMemcpyAsync(gl.d_mtp_res, gl.d_mtp_x, (size_t)T * H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+         nc_rmsnorm_bf16(gl.d_mtp_x, m.attn_norm, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
+ 
++        static const int mtp_topk_env = [] {
++            const char* v = std::getenv("STRATA_NC_MTP_TOPK");
++            return v ? std::atoi(v) : 0;
++        }();
++        NcConfig mtp_cfg = cfg;
++        if (mtp_topk_env > 0 && mtp_topk_env < cfg.num_experts_per_tok) {
++            mtp_cfg.num_experts_per_tok = std::clamp(mtp_topk_env, 1, cfg.num_experts_per_tok);
++        }
+         MoeDispatchPlan plan;
+         const bool has_sc = (m.moe.shortcut_pre_norm != nullptr) && cfg.mtp_shortcut_moe;
+         if (has_sc) {
+             nc_rmsnorm_bf16(gl.d_mtp_res, m.moe.shortcut_pre_norm, gl.d_shortcut, T, H, cfg.norm_eps, gl.stream);
+-            queue_moe_router(gl, m.moe, cfg, gl.d_shortcut, T);
++            queue_moe_router(gl, m.moe, mtp_cfg, gl.d_shortcut, T);
+         }
+ 
+         prefix_kv.on_mtp_write(m.pos, tok_ids, T, is_speculative_draft, checkpoints);
+@@ -4117,11 +4125,11 @@ struct NcEngine::Impl {
+         nc_add_bf16(gl.d_mtp_res, gl.d_mixer_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
+         nc_rmsnorm_bf16(gl.d_mtp_res, m.ffn_norm, gl.d_ffn_in, T, H, cfg.norm_eps, gl.stream);
+         if (!has_sc) {
+-            queue_moe_router(gl, m.moe, cfg, gl.d_ffn_in, T);
++            queue_moe_router(gl, m.moe, mtp_cfg, gl.d_ffn_in, T);
+         }
+         queue_moe_shared(gl, m.moe, cfg, gl.d_ffn_in, gl.d_shared_out, T);
+-        sync_and_dispatch_moe(gl, m.moe, cfg, T, has_sc && overlap_cpu, promote_thresh, stats, plan);
+-        finish_moe_routed(gl, m.moe, cfg, gl.d_routed_out, T, stats, plan);
++        sync_and_dispatch_moe(gl, m.moe, mtp_cfg, T, has_sc && overlap_cpu, promote_thresh, stats, plan);
++        finish_moe_routed(gl, m.moe, mtp_cfg, gl.d_routed_out, T, stats, plan);
+ 
+         nc_add_bf16(gl.d_routed_out, gl.d_shared_out, gl.d_ffn_out, (int64_t)T * H, gl.stream);
+         nc_add_bf16(gl.d_mtp_res, gl.d_ffn_out, gl.d_mtp_res, (int64_t)T * H, gl.stream);
+@@ -5100,21 +5108,43 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             const size_t gran = (size_t)nc_vmm_granularity(g.dev_id);
+             avail_b = (avail_b > gran) ? (avail_b - gran) : 0;
+         }
++        static const int mtp_slots_env = [] {
++            const char* v = std::getenv("STRATA_NC_MTP_SLOTS");
++            return v ? std::atoi(v) : -1;
++        }();
+         int slots_per_layer = 0;
++        int mtp_slots_override = -1;
+         if (!gpu_moes.empty()) {
+-            size_t sum_eb = 0;
+-            for (auto& pr : gpu_moes) sum_eb += pr.first->eb.total();
+-            if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
+-            slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
++            size_t main_sum_eb = 0;
++            size_t mtp_eb = 0;
++            bool has_mtp_here = false;
++            for (auto& pr : gpu_moes) {
++                if (pr.first == &impl_->mtp.moe) { has_mtp_here = true; mtp_eb = pr.first->eb.total(); }
++                else main_sum_eb += pr.first->eb.total();
++            }
++            if (has_mtp_here && mtp_slots_env >= 0 && main_sum_eb > 0) {
++                mtp_slots_override = std::clamp(mtp_slots_env, 0, cfg_.num_experts);
++                const size_t mtp_b = (size_t)mtp_slots_override * mtp_eb;
++                const size_t main_avail = (avail_b > mtp_b) ? (avail_b - mtp_b) : 0;
++                slots_per_layer = std::min((int)(main_avail / main_sum_eb), cfg_.num_experts);
++            } else {
++                const size_t sum_eb = main_sum_eb + mtp_eb;
++                if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
++                slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
++            }
+         }
++        auto layer_slots_for = [&](MoeLayerWeights* mp) -> int {
++            return (mp == &impl_->mtp.moe && mtp_slots_override >= 0) ? mtp_slots_override : slots_per_layer;
++        };
+         if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
+             size_t total_exp_bytes = 0;
+             for (auto& pr : gpu_moes) {
+                 MoeLayerWeights* mp = pr.first;
++                const int ls = layer_slots_for(mp);
+                 g.elastic_moes.push_back(mp);
+                 g.elastic_moe_off.push_back(total_exp_bytes);
+-                g.elastic_moe_max_slots.push_back(slots_per_layer);
+-                total_exp_bytes += (size_t)slots_per_layer * mp->eb.total();
++                g.elastic_moe_max_slots.push_back(ls);
++                total_exp_bytes += (size_t)ls * mp->eb.total();
+             }
+             if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
+                 !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
+@@ -5131,6 +5161,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         for (auto& pr : gpu_moes) {
+             MoeLayerWeights* mp = pr.first;
+             const int mi = pr.second;
++            const int ls = layer_slots_for(mp);
+             const uint64_t* hot_ptr = (placement_.eprof_loaded && mi >= 0 && mi < cfg_.num_moe_layers)
+                 ? (impl_->eprof_counts.data() + (size_t)mi * cfg_.num_experts) : nullptr;
+             const bool use_gguf_exp = (mp == &impl_->mtp.moe) ? impl_->mtp_is_gguf : impl_->is_gguf;
+@@ -5138,8 +5169,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+             PeerCtx* peer_arg = (gi == 0 && impl_->peer.active()) ? &impl_->peer : nullptr;
+             int peer_sl_arg   = (gi == 0 && impl_->peer.active()) ? peer_slots_per_layer : 0;
+             bool ok = use_gguf_exp
+-                ? impl_->gguf_load_moe_experts_placed(exp_gguf, g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
+-                : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
++                ? impl_->gguf_load_moe_experts_placed(exp_gguf, g, *mp, cfg_, ls, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
++                : impl_->load_moe_experts_placed(g, *mp, cfg_, ls, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
+             if (!ok) return false;
+             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
+                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
+-- 
+2.43.0
+

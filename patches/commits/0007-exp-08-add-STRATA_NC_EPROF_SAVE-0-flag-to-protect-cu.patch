@@ -1,0 +1,30 @@
+From c130e3cbfea1c31215946954cec511f86a514ce9 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 11:21:16 -0300
+Subject: [PATCH 07/17] exp/08: add STRATA_NC_EPROF_SAVE=0 flag to protect
+ curated coding expert profile
+
+---
+ src/nemochonk/nc_engine.cu | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index 6f86a7b..dd9ac41 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -4159,7 +4159,11 @@ void NcEngine::unload() {
+             }
+             moe_idx++;
+         }
+-        if (any_new) Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
++        static const bool eprof_save = [] {
++            const char* v = std::getenv("STRATA_NC_EPROF_SAVE");
++            return !v || std::atoi(v) != 0;
++        }();
++        if (any_new && eprof_save) Impl::write_eprof_file(impl_->eprof_path, cfg_.num_moe_layers, cfg_.num_experts, merged);
+     }
+     impl_->eprof_path.clear();
+     impl_->eprof_counts.clear();
+-- 
+2.43.0
+

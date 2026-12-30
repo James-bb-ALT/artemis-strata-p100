@@ -1,0 +1,26 @@
+# Binaries & build artifacts
+build-work/
+build-sm60/
+*.o
+*.a
+*.so
+*.nsys-rep
+*.sqlite
+__pycache__/
+*.pyc
+
+# Weights & large tokenizer files (do not commit)
+*.gguf
+tekken.json
+g2_tasks_90.jsonl
+HumanEval.jsonl.gz
+sanitized-mbpp.json
+
+# Local configs / secrets
+*.env
+.env
+*.bak.*
+config/run-strata-mistral.local.sh
+config/claude-code-settings.local.json
+results/
+logs/

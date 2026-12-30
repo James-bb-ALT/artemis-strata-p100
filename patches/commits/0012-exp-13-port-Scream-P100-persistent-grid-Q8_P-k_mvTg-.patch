@@ -1,0 +1,142 @@
+From b4cf41d1edfd6ef4997eb256e21a220db1377f26 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 13:47:46 -0300
+Subject: [PATCH 12/17] exp/13: port Scream-P100 persistent-grid Q8_P k_mvTg
+ (STRATA_NC_Q8P_PERSISTENT=N)
+
+---
+ src/nemochonk/nc_kquant_kernels.cu | 112 +++++++++++++++++++++++++++++
+ 1 file changed, 112 insertions(+)
+
+diff --git a/src/nemochonk/nc_kquant_kernels.cu b/src/nemochonk/nc_kquant_kernels.cu
+index 78798ec..55234c7 100644
+--- a/src/nemochonk/nc_kquant_kernels.cu
++++ b/src/nemochonk/nc_kquant_kernels.cu
+@@ -1705,12 +1705,124 @@ static void launch_q8p_sparse_col_gemv(const __nv_bfloat16* A, const uint8_t* W,
+     }
+ }
+ 
++// Scream-P100-inspired persistent-grid Q8_P GEMV for sm_60 (stages x once per SM-group in FP32, exact q8w fmaf!)
++// Activated via STRATA_NC_Q8P_PERSISTENT=1 (mode 1 = FP32 exact q8w persistent; default 0 = existing hfma2 kernel)
++__device__ __forceinline__ float sp_q8w(uint32_t v, int k, float e, float f) {
++    return fmaf(__int_as_float((int)__byte_perm(v, 0x4B000000u, 0x7504u | ((unsigned)k << 4))), e, f);
++}
++
++template <typename OutT, int MC, int RPW>
++__global__ void __launch_bounds__(256, 2)
++k_q8p_mvTg(const __nv_bfloat16* __restrict__ A,
++           const int8_t* __restrict__ Q,
++           const uint16_t* __restrict__ S,
++           OutT* __restrict__ C, int N, int K) {
++    extern __shared__ float xs[];
++    float4* xs4 = reinterpret_cast<float4*>(xs);
++    const int lane = threadIdx.x & 31;
++    const int nc16 = K >> 4;
++    const int nc4  = K >> 2;
++    const int nb   = K >> 5;
++    // Stage A[0..MC-1, 0..K-1] ONCE per block in transposed float4 layout [m*4+i][c] (zero bank conflicts)
++    for (int j = threadIdx.x; j < nc4; j += blockDim.x) {
++        const int c = j >> 2;
++        const int i = j & 3;
++        #pragma unroll
++        for (int m = 0; m < MC; ++m) {
++            const uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K + (j << 2)));
++            const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
++            float4 fv;
++            fv.x = kq_bf16_to_f32(ab[0]);
++            fv.y = kq_bf16_to_f32(ab[1]);
++            fv.z = kq_bf16_to_f32(ab[2]);
++            fv.w = kq_bf16_to_f32(ab[3]);
++            xs4[(m * 4 + i) * nc16 + c] = fv;
++        }
++    }
++    __syncthreads();
++    const int n_warps = blockDim.x >> 5;
++    for (int g = threadIdx.x >> 5; ; g += n_warps) {
++        const int r0 = (g * gridDim.x + blockIdx.x) * RPW;
++        if (r0 >= N) return;
++        const uint4* w = reinterpret_cast<const uint4*>(Q + (size_t)r0 * K);
++        const uint16_t* sc = S + (size_t)r0 * nb;
++        float acc[RPW][MC];
++        #pragma unroll
++        for (int r = 0; r < RPW; ++r)
++            #pragma unroll
++            for (int m = 0; m < MC; ++m) acc[r][m] = 0.0f;
++        for (int c = lane; c < nc16; c += 32) {
++            uint4 q[RPW];
++            float e[RPW], f[RPW];
++            #pragma unroll
++            for (int r = 0; r < RPW; ++r) {
++                const bool in = (r0 + r < N);
++                q[r] = in ? __ldg(w + (size_t)r * nc16 + c) : make_uint4(0u, 0u, 0u, 0u);
++                const float d = in ? __half2float(__ushort_as_half(__ldg(sc + (size_t)r * nb + (c >> 1)))) : 0.0f;
++                e[r] = d * 0.00390625f;
++                f[r] = d * -32896.0f;
++            }
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                float4 xx[MC];
++                #pragma unroll
++                for (int m = 0; m < MC; ++m) xx[m] = xs4[(m * 4 + i) * nc16 + c];
++                #pragma unroll
++                for (int r = 0; r < RPW; ++r) {
++                    const uint32_t a = (i == 0 ? q[r].x : i == 1 ? q[r].y : i == 2 ? q[r].z : q[r].w) ^ 0x80808080u;
++                    const float w0 = sp_q8w(a, 0, e[r], f[r]);
++                    const float w1 = sp_q8w(a, 1, e[r], f[r]);
++                    const float w2 = sp_q8w(a, 2, e[r], f[r]);
++                    const float w3 = sp_q8w(a, 3, e[r], f[r]);
++                    #pragma unroll
++                    for (int m = 0; m < MC; ++m) {
++                        acc[r][m] = fmaf(w0, xx[m].x, acc[r][m]);
++                        acc[r][m] = fmaf(w1, xx[m].y, acc[r][m]);
++                        acc[r][m] = fmaf(w2, xx[m].z, acc[r][m]);
++                        acc[r][m] = fmaf(w3, xx[m].w, acc[r][m]);
++                    }
++                }
++            }
++        }
++        #pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++            const int row = r0 + r;
++            #pragma unroll
++            for (int m = 0; m < MC; ++m) {
++                float v = acc[r][m];
++                #pragma unroll
++                for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
++                if (lane == 0 && row < N) { if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + row] = v; else C[(int64_t)m * N + row] = kq_f32_to_bf16(v); }
++            }
++        }
++    }
++}
++
+ template <typename OutT>
+ static void launch_q8p_gemv(const __nv_bfloat16* A, const uint8_t* W, OutT* C,
+                             int mc, int N, int K, cudaStream_t stream) {
+     if (mc <= 0) return;
+     const int8_t* qs_base = reinterpret_cast<const int8_t*>(W);
+     const uint16_t* d_base = reinterpret_cast<const uint16_t*>(W + nc_q8p_qs_bytes(N, K));
++    static const int q8p_pers = [] {
++        const char* v = std::getenv("STRATA_NC_Q8P_PERSISTENT");
++        return v ? std::atoi(v) : 0;
++    }();
++    if (q8p_pers > 0 && mc <= 4 && (K & 31) == 0) {
++        const size_t sh_bytes = (size_t)mc * (size_t)K * sizeof(float);
++        if (sh_bytes <= 48u * 1024u) {
++            // 56 SMs on P100; 2..4 persistent CTAs/SM keeps x resident in shmem!
++            const int rpw = (mc == 1) ? 2 : 4;
++            const int max_grid = (N + 8 * rpw - 1) / (8 * rpw);
++            const int grid = (max_grid < 56 * 2) ? max_grid : (56 * q8p_pers);
++            switch (mc) {
++                case 1: k_q8p_mvTg<OutT, 1, 2><<<grid, 256, sh_bytes, stream>>>(A, qs_base, d_base, C, N, K); return;
++                case 2: k_q8p_mvTg<OutT, 2, 4><<<grid, 256, sh_bytes, stream>>>(A, qs_base, d_base, C, N, K); return;
++                case 3: k_q8p_mvTg<OutT, 3, 4><<<grid, 256, sh_bytes, stream>>>(A, qs_base, d_base, C, N, K); return;
++                default: k_q8p_mvTg<OutT, 4, 4><<<grid, 256, sh_bytes, stream>>>(A, qs_base, d_base, C, N, K); return;
++            }
++        }
++    }
+     const int grid = (N + 7) / 8;
+     switch (mc) {
+         case 1: k_q8p_gemv_t<OutT, 1, 2><<<grid, 128, 0, stream>>>(A, qs_base, d_base, C, N, K); break;
+-- 
+2.43.0
+

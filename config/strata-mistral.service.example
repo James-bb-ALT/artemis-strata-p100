@@ -1,0 +1,18 @@
+[Unit]
+Description=Artemis-Strata SM60 - Mistral 5 NemoChonk Nano 95B Pure-Q4 128K (Tesla P100)
+After=network-online.target nvidia-p100-powerlimit.service
+Wants=network-online.target nvidia-p100-powerlimit.service
+
+[Service]
+Type=simple
+User=<SERVICE_USER>
+WorkingDirectory=/srv/ai/runtimes/strata
+Environment="CUDA_VISIBLE_DEVICES=<P100_GPU_UUID>"
+ExecStart=/srv/ai/config/run-strata-mistral.sh
+StandardOutput=append:/srv/ai/logs/strata-mistral.log
+StandardError=append:/srv/ai/logs/strata-mistral.log
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,56 @@
+From 96d915c6efc1b9a61323e7a2ecdf7a7393393c39 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 12:33:38 -0300
+Subject: [PATCH 09/17] exp/09: add greedy draft_mtp_ms & draft_head_ms
+ profiler behind STRATA_NC_DECODE_PROF=1
+
+---
+ src/nemochonk/nc_engine.cu | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index 8f46c01..ecd4dd8 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -6175,10 +6175,15 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+             : ((mtp_draft_vocab > 0 && mtp_draft_vocab < cfg_.vocab_size) ? mtp_draft_vocab : cfg_.vocab_size);
+         NcLinearWeight draft_out_w = gl.output_w;
+         draft_out_w.N = draft_V;
++        static const bool gdprof_mtp_on = std::getenv("STRATA_NC_DECODE_PROF") != nullptr;
++        static double gd_draft_mtp_ms = 0.0, gd_draft_head_ms = 0.0;
++        static int gd_draft_steps = 0;
+         for (int d = 0; d < depth; ++d) {
+             if (m.pos >= opts_.max_ctx) break;
++            auto dm0 = gdprof_mtp_on ? (cudaStreamSynchronize(gl.stream), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
+                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
++            auto dm1 = gdprof_mtp_on ? (cudaStreamSynchronize(gl.stream), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+             cur_h = gl.d_final_h;
+             if (use_shortlist) {
+                 nc_q8p_indexed_linear_f32(gl.d_final_h, gl.output_w, impl_->d_draft_vocab_ids, draft_V, gl.d_logits, 1, gl.stream);
+@@ -6189,12 +6194,22 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+             int pred = 0;
+             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+             cudaStreamSynchronize(gl.stream);
++            if (gdprof_mtp_on) {
++                auto dm2 = std::chrono::steady_clock::now();
++                gd_draft_mtp_ms  += std::chrono::duration<double, std::milli>(dm1 - dm0).count();
++                gd_draft_head_ms += std::chrono::duration<double, std::milli>(dm2 - dm1).count();
++            }
+             if (use_shortlist && pred >= 0 && pred < draft_V) {
+                 pred = impl_->draft_vocab_ids[(size_t)pred];
+             }
+             draft_ids.push_back(pred);
+             cur_tok = pred;
+         }
++        if (gdprof_mtp_on && (++gd_draft_steps & 63) == 0) {
++            std::fprintf(stderr, "[nc-gdprof-mtp] steps=%d draft_mtp=%.2fms draft_head=%.2fms (avg/step, depth=%d)\n",
++                         gd_draft_steps, gd_draft_mtp_ms / (double)gd_draft_steps, gd_draft_head_ms / (double)gd_draft_steps, depth);
++            std::fflush(stderr);
++        }
+         }
+     }
+ 
+-- 
+2.43.0
+

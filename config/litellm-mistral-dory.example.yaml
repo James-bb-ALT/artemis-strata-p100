@@ -1,0 +1,17 @@
+model_list:
+  - model_name: mistral-nano
+    litellm_params:
+      model: openai/mistral-nano
+      api_base: http://<STRATA_HOST>:8081/v1
+      api_key: "sk-local-unused"
+      timeout: 600
+
+  - model_name: dory-worker
+    litellm_params:
+      model: openai/dory-worker
+      api_base: http://<DORY_HOST>:8083/v1
+      api_key: "sk-local-unused"
+      timeout: 180
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

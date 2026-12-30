@@ -1,0 +1,110 @@
+From 8f3f06cc07aab4d1465015568f15bd5575eb0eb2 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 11:00:34 -0300
+Subject: [PATCH 04/17] exp/05: graceful SIGTERM/SIGINT exit in HTTP server
+ (flushes eprof) + 20 init threads
+
+---
+ src/nemochonk/nc_engine.cu       | 10 +++++-----
+ src/nemochonk/nc_http_server.hpp | 22 ++++++++++++++++++++++
+ 2 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index dab0b62..5183c90 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -1595,7 +1595,7 @@ struct NcEngine::Impl {
+         if (cur_off > 0) m.host_arena = alloc_huge_arena(cur_off);
+ 
+         // Load host-resident experts in parallel
+-        const int n_thr = std::min(16, std::max(1, (int)std::thread::hardware_concurrency()));
++        const int n_thr = std::min(20, std::max(1, (int)std::thread::hardware_concurrency()));
+         std::vector<std::string> terrs((size_t)n_thr);
+         std::vector<std::thread> threads;
+         threads.reserve((size_t)n_thr);
+@@ -1914,7 +1914,7 @@ struct NcEngine::Impl {
+         const size_t qs_bytes = planar ? nc_q8p_qs_bytes(outer_n, inner_k) : 0;
+         const size_t q8_bytes = planar ? nc_q8p_total_bytes(outer_n, inner_k) : ((size_t)N * (size_t)(K / 32) * 34u);
+         std::vector<uint8_t> q8_buf(q8_bytes);
+-        const int n_thr = (outer_n >= 512) ? std::max(1, std::min(16, (int)std::thread::hardware_concurrency())) : 1;
++        const int n_thr = (outer_n >= 512) ? std::max(1, std::min(20, (int)std::thread::hardware_concurrency())) : 1;
+         auto quant_range = [&](int r0, int r1) {
+             for (int r = r0; r < r1; ++r) {
+                 int8_t* qs_row = planar ? (reinterpret_cast<int8_t*>(q8_buf.data()) + (size_t)r * inner_k) : nullptr;
+@@ -1986,7 +1986,7 @@ struct NcEngine::Impl {
+         const size_t qs_bytes = nc_q8p_qs_bytes(N, K);
+         const size_t q8p_bytes = nc_q8p_total_bytes(N, K);
+         std::vector<uint8_t> q8p_buf(q8p_bytes);
+-        const int n_thr = (N >= 512) ? std::max(1, std::min(16, (int)std::thread::hardware_concurrency())) : 1;
++        const int n_thr = (N >= 512) ? std::max(1, std::min(20, (int)std::thread::hardware_concurrency())) : 1;
+         auto repack_range = [&](int r0, int r1) {
+             for (int r = r0; r < r1; ++r) {
+                 const uint8_t* srow = q8_0_buf + (size_t)r * (size_t)nb_row * 34u;
+@@ -2032,7 +2032,7 @@ struct NcEngine::Impl {
+         const size_t qs_bytes = nc_q4p_qs_bytes(N, K);
+         const size_t q4p_bytes = nc_q4p_total_bytes(N, K);
+         std::vector<uint8_t> q4p_buf(q4p_bytes);
+-        const int n_thr = (N >= 512) ? std::max(1, std::min(16, (int)std::thread::hardware_concurrency())) : 1;
++        const int n_thr = (N >= 512) ? std::max(1, std::min(20, (int)std::thread::hardware_concurrency())) : 1;
+         auto quant_range = [&](int r0, int r1) {
+             for (int r = r0; r < r1; ++r) {
+                 const uint8_t* srow = q8_0_buf + (size_t)r * (size_t)nb_row * 34u;
+@@ -2688,7 +2688,7 @@ struct NcEngine::Impl {
+             }
+         };
+ 
+-        const int n_thr = std::min(16, std::max(1, (int)std::thread::hardware_concurrency()));
++        const int n_thr = std::min(20, std::max(1, (int)std::thread::hardware_concurrency()));
+         if (cur_off > 0) {
+             static const bool sparse_w2_env = [] {
+                 const char* v = std::getenv("STRATA_NC_CPU_SPARSE_W2");
+diff --git a/src/nemochonk/nc_http_server.hpp b/src/nemochonk/nc_http_server.hpp
+index 383feac..6272f83 100644
+--- a/src/nemochonk/nc_http_server.hpp
++++ b/src/nemochonk/nc_http_server.hpp
+@@ -7,6 +7,10 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#ifndef _WIN32
++#include <csignal>
++#include <poll.h>
++#endif
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+@@ -936,6 +940,12 @@ inline int run_openai_http_server(NcEngine& eng,
+     }
+     VisionHelper* vh_ptr = vision_helper.alive() ? &vision_helper : nullptr;
+ 
++#ifndef _WIN32
++    static std::atomic<bool> g_nc_http_stop{false};
++    auto _nc_sig_handler = [](int) { g_nc_http_stop.store(true, std::memory_order_relaxed); };
++    std::signal(SIGTERM, _nc_sig_handler);
++    std::signal(SIGINT, _nc_sig_handler);
++#endif
+     uint64_t req_counter = 0;
+     // Last-request speed stats for /v1/status (single-threaded server).
+     double last_pp_ms = 0, last_tg_ms = 0, last_pp_tps = 0, last_tg_tps = 0, last_hit_pct = 0, last_mtp_pct = 0;
+@@ -943,6 +953,18 @@ inline int run_openai_http_server(NcEngine& eng,
+     int64_t last_req_ts = 0;
+ 
+     for (;;) {
++#ifndef _WIN32
++        if (g_nc_http_stop.load(std::memory_order_relaxed)) {
++            std::fprintf(stderr, "[nc-http] Signal received, shutting down cleanly (flushing eprof)...\n");
++            std::fflush(stderr);
++            break;
++        }
++        struct pollfd pfd{};
++        pfd.fd = srv;
++        pfd.events = POLLIN;
++        int pr = ::poll(&pfd, 1, 500);
++        if (pr <= 0) continue;
++#endif
+         sockaddr_in cli_addr{};
+ #ifdef _WIN32
+         int cli_len = sizeof(cli_addr);
+-- 
+2.43.0
+

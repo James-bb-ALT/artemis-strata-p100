@@ -1,0 +1,130 @@
+From 827793e922366e1976f0c208e581b4d3673198ae Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 11:00:34 -0300
+Subject: [PATCH 03/17] exp/04: add STRATA_NC_MTP_DYN=1 oscillation-free
+ dynamic MTP depth + greedy verify_head profiler
+
+---
+ src/nemochonk/nc_engine.cu | 57 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index 70867fb..dab0b62 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -1106,6 +1106,8 @@ struct NcEngine::Impl {
+     NcPrefixKvTracker prefix_kv;
+     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
+     size_t suffix_synced_len = 0;
++    double mtp_first_hit_ewma = 0.55;
++    int mtp_dyn_steps = 0;
+     std::vector<float> mtp_draft_logits_host;
+     std::vector<float> mtp_verify_logits_host;
+     std::vector<int32_t> draft_vocab_ids;
+@@ -5079,6 +5081,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
+         impl_->suffix_drafter->configure_from_env();
+         impl_->suffix_synced_len = 0;
+     }
++    impl_->mtp_first_hit_ewma = 0.55;
++    impl_->mtp_dyn_steps = 0;
+     reset_state();
+ 
+     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+@@ -5999,6 +6003,23 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+     depth = std::min(depth, std::min(impl_->gdp_hist_slots - 1, std::max(0, opts_.max_ctx - cur_pos_ - 1)));
+     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0);
+     if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
++    static const int mtp_dyn_mode = [] {
++        const char* v = std::getenv("STRATA_NC_MTP_DYN");
++        return v ? std::atoi(v) : 0;
++    }();
++    static const float mtp_dyn_t2 = [] {
++        const char* v = std::getenv("STRATA_NC_MTP_DYN_T2");
++        return v ? std::strtof(v, nullptr) : 0.65f;
++    }();
++    static const float mtp_dyn_t3 = [] {
++        const char* v = std::getenv("STRATA_NC_MTP_DYN_T3");
++        return v ? std::strtof(v, nullptr) : 0.88f;
++    }();
++    if (!df2_on && mtp_dyn_mode != 0 && impl_->mtp.loaded && depth > 1) {
++        const double e = impl_->mtp_first_hit_ewma;
++        const int cap_d = (e >= (double)mtp_dyn_t3) ? 3 : ((e >= (double)mtp_dyn_t2) ? 2 : 1);
++        depth = std::min(depth, cap_d);
++    }
+     if (((!impl_->mtp.loaded && !df2_on) || depth <= 0) && !have_lookup) {
+         int nxt = 0;
+         if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) return false;
+@@ -6115,6 +6136,10 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+     if (!ok) return false;
+ 
+     // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
++    static const bool gdprof_on = std::getenv("STRATA_NC_DECODE_PROF") != nullptr;
++    static double gd_head_ms = 0.0;
++    static int gd_steps = 0;
++    auto gdh0 = gdprof_on ? (cudaStreamSynchronize(gl.stream), std::chrono::steady_clock::now()) : std::chrono::steady_clock::time_point{};
+     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
+     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+     for (int i = 0; i < Vlen; ++i) {
+@@ -6124,6 +6149,15 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+     std::vector<int> target_ids((size_t)Vlen);
+     cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+     cudaStreamSynchronize(gl.stream);
++    if (gdprof_on) {
++        gd_head_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gdh0).count();
++        if ((++gd_steps & 63) == 0) {
++            std::fprintf(stderr, "[nc-gdprof] steps=%d verify_head=%.2fms (avg/step, last_Vlen=%d)
++",
++                         gd_steps, gd_head_ms / (double)gd_steps, Vlen);
++            std::fflush(stderr);
++        }
++    }
+ 
+     int accepted = 0;
+     for (int d = 0; d < (int)draft_ids.size(); ++d) {
+@@ -6148,6 +6182,9 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+         stats_.mtp_drafted += (uint64_t)draft_ids.size();
+         stats_.mtp_accepted += (uint64_t)accepted;
+         stats_.mtp_steps += 1;
++        const double first_hit = (accepted >= 1) ? 1.0 : 0.0;
++        impl_->mtp_first_hit_ewma = 0.85 * impl_->mtp_first_hit_ewma + 0.15 * first_hit;
++        impl_->mtp_dyn_steps++;
+     }
+ 
+     // 4. ZERO-REPLAY on-device GDP state rollback to exact index `accepted` (10 microseconds D2D!)
+@@ -6385,6 +6422,23 @@ bool NcEngine::step_mtp_sampled(int last_token, int depth, const NcSampleParams&
+     depth = std::min(depth, std::min(impl_->gdp_hist_slots - 1, std::max(0, opts_.max_ctx - cur_pos_ - 1)));
+     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0);
+     if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
++    static const int mtp_dyn_mode_s = [] {
++        const char* v = std::getenv("STRATA_NC_MTP_DYN");
++        return v ? std::atoi(v) : 0;
++    }();
++    static const float mtp_dyn_t2_s = [] {
++        const char* v = std::getenv("STRATA_NC_MTP_DYN_T2");
++        return v ? std::strtof(v, nullptr) : 0.65f;
++    }();
++    static const float mtp_dyn_t3_s = [] {
++        const char* v = std::getenv("STRATA_NC_MTP_DYN_T3");
++        return v ? std::strtof(v, nullptr) : 0.88f;
++    }();
++    if (!df2_on && mtp_dyn_mode_s != 0 && impl_->mtp.loaded && depth > 1) {
++        const double e = impl_->mtp_first_hit_ewma;
++        const int cap_d = (e >= (double)mtp_dyn_t3_s) ? 3 : ((e >= (double)mtp_dyn_t2_s) ? 2 : 1);
++        depth = std::min(depth, cap_d);
++    }
+     const int V = cfg_.vocab_size;
+ 
+     if (((!impl_->mtp.loaded && !df2_on) || depth <= 0) && !have_lookup) {
+@@ -6727,6 +6781,9 @@ bool NcEngine::step_mtp_sampled(int last_token, int depth, const NcSampleParams&
+         stats_.mtp_drafted += (uint64_t)draft_ids.size();
+         stats_.mtp_accepted += (uint64_t)accepted;
+         stats_.mtp_steps += 1;
++        const double first_hit = (accepted >= 1) ? 1.0 : 0.0;
++        impl_->mtp_first_hit_ewma = 0.85 * impl_->mtp_first_hit_ewma + 0.15 * first_hit;
++        impl_->mtp_dyn_steps++;
+     }
+ 
+     if (accepted < (int)draft_ids.size()) {
+-- 
+2.43.0
+

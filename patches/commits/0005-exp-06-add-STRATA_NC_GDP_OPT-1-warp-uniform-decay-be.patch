@@ -1,0 +1,118 @@
+From 03a63f2db5ba4a9fbe2c881b5ed96f47a2c9ce0b Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 11:00:35 -0300
+Subject: [PATCH 05/17] exp/06: add STRATA_NC_GDP_OPT=1 warp-uniform
+ decay/beta/v broadcast in GDP recurrence
+
+---
+ src/nemochonk/nc_engine.cu  |  3 +--
+ src/nemochonk/nc_kernels.cu | 50 ++++++++++++++++++++++++++++++-------
+ 2 files changed, 42 insertions(+), 11 deletions(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index 5183c90..212a399 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -6152,8 +6152,7 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
+     if (gdprof_on) {
+         gd_head_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gdh0).count();
+         if ((++gd_steps & 63) == 0) {
+-            std::fprintf(stderr, "[nc-gdprof] steps=%d verify_head=%.2fms (avg/step, last_Vlen=%d)
+-",
++            std::fprintf(stderr, "[nc-gdprof] steps=%d verify_head=%.2fms (avg/step, last_Vlen=%d)\n",
+                          gd_steps, gd_head_ms / (double)gd_steps, Vlen);
+             std::fflush(stderr);
+         }
+diff --git a/src/nemochonk/nc_kernels.cu b/src/nemochonk/nc_kernels.cu
+index e8b0026..5e02141 100644
+--- a/src/nemochonk/nc_kernels.cu
++++ b/src/nemochonk/nc_kernels.cu
+@@ -1508,6 +1508,7 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
+ 
+ 
+ // Barrier-free warp-shuffle GDP recurrence (dk=128, dv=64, 4 warps/CTA x 2 rows/warp = 192 CTAs, 0 __syncthreads, 0 smem!)
++template <bool GDP_OPT = false>
+ __global__ void __launch_bounds__(128, 8)
+ k_gdp_recurrence_warp_bf16(
+     const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
+@@ -1542,8 +1543,17 @@ k_gdp_recurrence_warp_bf16(
+     const int b_st = (beta_stride  > 0) ? beta_stride  : (H * n_hh);
+ 
+     for (int t = 0; t < T; ++t) {
+-        const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * d_st + h]) + bias_h;
+-        const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
++        float decay_f = 0.0f;
++        if constexpr (GDP_OPT) {
++            if (lane == 0) {
++                const float d_in = nc_bf16_to_f32_dev(__ldg(decay_raw + (int64_t)t * d_st + h)) + bias_h;
++                decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
++            }
++            decay_f = __shfl_sync(0xFFFFFFFFu, decay_f, 0);
++        } else {
++            const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * d_st + h]) + bias_h;
++            decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
++        }
+         s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
+         s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
+ 
+@@ -1552,7 +1562,7 @@ k_gdp_recurrence_warp_bf16(
+                 ? (((int64_t)t * n_hh + hh) * H + h)
+                 : ((((int64_t)t * H + h) * n_hh) + hh);
+             const int64_t b_idx = (int64_t)t * b_st + (hh_outer ? (hh * H + h) : (h * n_hh + hh));
+-            const uint2 ku = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
++            const uint2 ku = __ldg(reinterpret_cast<const uint2*>(k + kh_idx * 128) + lane);
+             float2 k01 = nc_bf162_to_f32x2_dev(ku.x);
+             float2 k23 = nc_bf162_to_f32x2_dev(ku.y);
+             const float ksq = warp_reduce_sum(k01.x * k01.x + k01.y * k01.y + k23.x * k23.x + k23.y * k23.y);
+@@ -1562,9 +1572,21 @@ k_gdp_recurrence_warp_bf16(
+             const float kv_mem0 = warp_reduce_sum(s0.x * k01.x + s0.y * k01.y + s0.z * k23.x + s0.w * k23.y);
+             const float kv_mem1 = warp_reduce_sum(s1.x * k01.x + s1.y * k01.y + s1.z * k23.x + s1.w * k23.y);
+ 
+-            const float v0 = nc_bf16_to_f32_dev(v[kh_idx * 64 + dv0]);
+-            const float v1 = nc_bf16_to_f32_dev(v[kh_idx * 64 + dv1]);
+-            const float beta_f = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[b_idx]));
++            float v0 = 0.0f, v1 = 0.0f, beta_f = 0.0f;
++            if constexpr (GDP_OPT) {
++                if (lane == 0) {
++                    v0 = nc_bf16_to_f32_dev(__ldg(v + kh_idx * 64 + dv0));
++                    v1 = nc_bf16_to_f32_dev(__ldg(v + kh_idx * 64 + dv1));
++                    beta_f = d_sigmoid(nc_bf16_to_f32_dev(__ldg(beta_raw + b_idx)));
++                }
++                v0 = __shfl_sync(0xFFFFFFFFu, v0, 0);
++                v1 = __shfl_sync(0xFFFFFFFFu, v1, 0);
++                beta_f = __shfl_sync(0xFFFFFFFFu, beta_f, 0);
++            } else {
++                v0 = nc_bf16_to_f32_dev(v[kh_idx * 64 + dv0]);
++                v1 = nc_bf16_to_f32_dev(v[kh_idx * 64 + dv1]);
++                beta_f = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[b_idx]));
++            }
+             const float d0 = (v0 - kv_mem0) * beta_f;
+             const float d1 = (v1 - kv_mem1) * beta_f;
+ 
+@@ -2364,10 +2386,20 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
+         }
+     }
+     if (dk == 128 && dv == 64) {
++        static const bool gdp_opt_on = [] {
++            const char* v = std::getenv("STRATA_NC_GDP_OPT");
++            return v && std::atoi(v) != 0;
++        }();
+         dim3 grid(n_heads, dv / 8);
+-        k_gdp_recurrence_warp_bf16<<<grid, 128, 0, stream>>>(
+-            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T_rem, n_heads, n_hh,
+-            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, decay_stride, beta_stride);
++        if (gdp_opt_on) {
++            k_gdp_recurrence_warp_bf16<true><<<grid, 128, 0, stream>>>(
++                q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T_rem, n_heads, n_hh,
++                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, decay_stride, beta_stride);
++        } else {
++            k_gdp_recurrence_warp_bf16<false><<<grid, 128, 0, stream>>>(
++                q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T_rem, n_heads, n_hh,
++                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer, decay_stride, beta_stride);
++        }
+         return;
+     }
+     dim3 grid(n_heads, dv / 8);
+-- 
+2.43.0
+

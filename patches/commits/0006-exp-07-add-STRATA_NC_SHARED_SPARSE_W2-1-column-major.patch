@@ -1,0 +1,274 @@
+From 937dcfa26265fa8632b64d9a7cede4b4a09658e4 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 11:21:16 -0300
+Subject: [PATCH 06/17] exp/07: add STRATA_NC_SHARED_SPARSE_W2=1 column-major
+ sparse Q4_P kernel for shared_w2/dense.w2
+
+---
+ src/nemochonk/nc_engine.cu         |  83 +++++++++++++++++-
+ src/nemochonk/nc_kquant_kernels.cu | 130 ++++++++++++++++++++++++++++-
+ 2 files changed, 207 insertions(+), 6 deletions(-)
+
+diff --git a/src/nemochonk/nc_engine.cu b/src/nemochonk/nc_engine.cu
+index 212a399..6f86a7b 100644
+--- a/src/nemochonk/nc_engine.cu
++++ b/src/nemochonk/nc_engine.cu
+@@ -2026,7 +2026,79 @@ struct NcEngine::Impl {
+     }
+ 
+     bool upload_repacked_q8_0_to_q4p(GpuCtx& g, const uint8_t* q8_0_buf, int N, int K,
+-                                     NcLinearWeight& out, std::string& err, bool track_prefill_deq) {
++                                     NcLinearWeight& out, std::string& err, bool track_prefill_deq,
++                                     bool col_major = false) {
++        if (col_major && (N % 32 == 0)) {
++            // Dequantize [N, K] Q8_0 rows to float, then pack column-major [K, N] Q4_P (block-32 along N).
++            const int nb_k = K / 32;
++            const int nb_n = N / 32;
++            const int half_N = N >> 1;
++            const size_t qs_bytes = nc_q4p_qs_bytes(K, N);
++            const size_t q4p_bytes = nc_q4p_total_bytes(K, N);
++            std::vector<float> mat((size_t)N * (size_t)K);
++            for (int r = 0; r < N; ++r) {
++                const uint8_t* srow = q8_0_buf + (size_t)r * (size_t)nb_k * 34u;
++                for (int b = 0; b < nb_k; ++b) {
++                    const uint8_t* blk = srow + (size_t)b * 34u;
++                    uint16_t dh; std::memcpy(&dh, blk, 2);
++                    const float d8 = host_fp16_to_f32(dh);
++                    const int8_t* qs8 = reinterpret_cast<const int8_t*>(blk + 2);
++                    for (int j = 0; j < 32; ++j) mat[(size_t)r * K + b * 32 + j] = d8 * (float)qs8[j];
++                }
++            }
++            std::vector<uint8_t> q4p_buf(q4p_bytes);
++            const int n_thr = (K >= 512) ? std::max(1, std::min(20, (int)std::thread::hardware_concurrency())) : 1;
++            auto pack_cols = [&](int k0, int k1) {
++                for (int k = k0; k < k1; ++k) {
++                    uint8_t* qrow = q4p_buf.data() + (size_t)k * half_N;
++                    uint16_t* drow = reinterpret_cast<uint16_t*>(q4p_buf.data() + qs_bytes) + (size_t)k * nb_n;
++                    for (int bn = 0; bn < nb_n; ++bn) {
++                        float vals[32];
++                        float amax = 0.0f;
++                        for (int j = 0; j < 32; ++j) {
++                            float v = mat[(size_t)(bn * 32 + j) * K + k];
++                            vals[j] = v;
++                            float av = std::fabs(v);
++                            if (av > amax) amax = av;
++                        }
++                        const float d = amax / 7.0f;
++                        const float id = (d > 0.0f) ? (7.0f / amax) : 0.0f;
++                        drow[bn] = host_f32_to_fp16_rn(d);
++                        uint8_t u[32];
++                        for (int j = 0; j < 32; ++j) {
++                            int q = std::clamp((int)std::lrintf(vals[j] * id), -7, 7);
++                            u[j] = (uint8_t)(q + 8);
++                        }
++                        uint8_t* qblk = qrow + (size_t)bn * 16u;
++                        for (int i = 0; i < 8; ++i) {
++                            qblk[i]     = (uint8_t)(u[i]      | (u[i + 8]  << 4));
++                            qblk[8 + i] = (uint8_t)(u[16 + i] | (u[24 + i] << 4));
++                        }
++                    }
++                }
++            };
++            if (n_thr > 1) {
++                std::vector<std::thread> ths;
++                for (int ti = 0; ti < n_thr; ++ti)
++                    ths.emplace_back(pack_cols, (int)((int64_t)K * ti / n_thr), (int)((int64_t)K * (ti + 1) / n_thr));
++                for (auto& th : ths) th.join();
++            } else {
++                pack_cols(0, K);
++            }
++            out = NcLinearWeight{};
++            out.qtype = NcQuantType::Q4_P;
++            out.N = N;
++            out.K = K;
++            out.col_major = true;
++            out.raw = g.dev_alloc<uint8_t>(q4p_bytes, err);
++            if (!out.raw) return false;
++            NC_CUDA_CHECK(cudaMemcpy(out.raw, q4p_buf.data(), q4p_bytes, cudaMemcpyHostToDevice));
++            if (track_prefill_deq) {
++                g.max_deq_elems = std::max(g.max_deq_elems, (size_t)N * (size_t)K);
++                g.max_linear_io = std::max(g.max_linear_io, (size_t)(N + K));
++            }
++            return true;
++        }
+         const int nb_row = K / 32;
+         const int half_K = K >> 1;
+         const size_t qs_bytes = nc_q4p_qs_bytes(N, K);
+@@ -2196,7 +2268,14 @@ struct NcEngine::Impl {
+         }
+         if (qt == NcQuantType::Q8_0 && q8p_enabled(g) && (K % 32 == 0)) {
+             if (trunk_q4_match(name)) {
+-                return upload_repacked_q8_0_to_q4p(g, buf.data(), N, K, out, err, track_prefill_deq);
++                static const bool sh_sp_w2 = [] {
++                    const char* v = std::getenv("STRATA_NC_SHARED_SPARSE_W2");
++                    return v && std::atoi(v) != 0;
++                }();
++                const bool is_w2_q4 = (sh_sp_w2 && g.sm_version == 60 && (N % 32 == 0) &&
++                                       (name.find("ffn_down_shexp.weight") != std::string::npos ||
++                                        name.find("ffn_down.weight") != std::string::npos));
++                return upload_repacked_q8_0_to_q4p(g, buf.data(), N, K, out, err, track_prefill_deq, is_w2_q4);
+             }
+             return upload_repacked_q8_0_to_q8p(g, buf.data(), N, K, out, err, track_prefill_deq);
+         }
+diff --git a/src/nemochonk/nc_kquant_kernels.cu b/src/nemochonk/nc_kquant_kernels.cu
+index d44e6de..78798ec 100644
+--- a/src/nemochonk/nc_kquant_kernels.cu
++++ b/src/nemochonk/nc_kquant_kernels.cu
+@@ -1883,6 +1883,120 @@ k_q4p_gemv_t(const __nv_bfloat16* __restrict__ A,
+     }
+ }
+ 
++// Column-major sparse Q4_P W4A16 GEMV (skips ReLU^2 zero input columns via ballot_sync + ffs).
++// Layout: qs_col [K, N/2] packed nibbles (lo = row0..15 of 32-row block, hi = row16..31) with +8 bias;
++//         d_col  [K, N/32] fp16 block scales (same plane alignment as Q4_P).
++template <typename OutT, int MC>
++__global__ void __launch_bounds__(128, 8)
++k_q4p_sparse_col_gemv(const __nv_bfloat16* __restrict__ A,
++                      const uint8_t* __restrict__ qs_col,
++                      const uint16_t* __restrict__ d_col,
++                      OutT* __restrict__ C, int N, int K) {
++    const int r0   = blockIdx.x * 128;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int nb_col = N >> 5;
++    const int half_N = N >> 1;
++
++    __shared__ float s_a[4][MC][32];
++    __shared__ float s_red[4][128];
++
++    float acc[MC][4];
++    #pragma unroll
++    for (int m = 0; m < MC; ++m) {
++        acc[m][0] = 0.0f; acc[m][1] = 0.0f; acc[m][2] = 0.0f; acc[m][3] = 0.0f;
++    }
++
++    // Each lane handles 4 consecutive rows in a 32-row block (blk = lane>>3 in 0..3, slot = lane&7 in 0..7).
++    // Byte offset inside the 16-byte block: [0..7] holds lo=row(0..7), hi=row(8..15); [8..15] holds lo=row(16..23), hi=row(24..31).
++    const int blk_in_cta = lane >> 3;        // 0..3
++    const int slot       = lane & 7;         // 0..7
++    const int d_off      = (r0 >> 5) + blk_in_cta;
++    const int row_ok     = (r0 + blk_in_cta * 32) < N;
++
++    for (int k0 = warp * 32; k0 < K; k0 += 128) {
++        bool nz = false;
++        #pragma unroll
++        for (int m = 0; m < MC; ++m) {
++            float av = 0.0f;
++            if (k0 + lane < K) {
++                const uint16_t raw = *reinterpret_cast<const uint16_t*>(A + (int64_t)m * K + k0 + lane);
++                if ((raw & 0x7FFFu) != 0u) {
++                    nz = true;
++                    av = __uint_as_float(static_cast<uint32_t>(raw) << 16);
++                }
++            }
++            s_a[warp][m][lane] = av;
++        }
++        uint32_t m_union = __ballot_sync(0xFFFFFFFFu, nz);
++        if (m_union == 0u) continue;
++        __syncwarp();
++
++        if (row_ok) {
++            const size_t q_off = (size_t)d_off * 16u + (size_t)slot;
++            while (m_union) {
++                const int dk = __ffs(m_union) - 1;
++                m_union &= m_union - 1;
++                const int k_col = k0 + dk;
++                const uint8_t* qp = qs_col + (size_t)k_col * half_N + q_off;
++                const uint32_t b0 = __ldg(qp);
++                const uint32_t b1 = __ldg(qp + 8);
++                const float dw = __half2float(__ushort_as_half(__ldg(d_col + (size_t)k_col * nb_col + d_off)));
++                const float w0 = (float)((int)(b0 & 0xFu) - 8);
++                const float w1 = (float)((int)(b0 >> 4) - 8);
++                const float w2 = (float)((int)(b1 & 0xFu) - 8);
++                const float w3 = (float)((int)(b1 >> 4) - 8);
++                #pragma unroll
++                for (int m = 0; m < MC; ++m) {
++                    const float ad = s_a[warp][m][dk] * dw;
++                    if (ad != 0.0f) {
++                        acc[m][0] = fmaf(ad, w0, acc[m][0]);
++                        acc[m][1] = fmaf(ad, w1, acc[m][1]);
++                        acc[m][2] = fmaf(ad, w2, acc[m][2]);
++                        acc[m][3] = fmaf(ad, w3, acc[m][3]);
++                    }
++                }
++            }
++        }
++    }
++
++    for (int m = 0; m < MC; ++m) {
++        if (m > 0) __syncthreads();
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int local_r = blk_in_cta * 32 + i * 8 + slot;
++            s_red[warp][local_r] = acc[m][i];
++        }
++        __syncthreads();
++        const int r = r0 + threadIdx.x;
++        if (r < N) {
++            const float sum = (s_red[0][threadIdx.x] + s_red[1][threadIdx.x]) +
++                              (s_red[2][threadIdx.x] + s_red[3][threadIdx.x]);
++            if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + r] = sum;
++            else C[(int64_t)m * N + r] = kq_f32_to_bf16(sum);
++        }
++    }
++}
++
++template <typename OutT>
++static void launch_q4p_sparse_col_gemv(const __nv_bfloat16* A, const uint8_t* W, OutT* C,
++                                       int mc, int N, int K, cudaStream_t stream) {
++    if (mc <= 0) return;
++    const uint8_t* qs_col = W;
++    const uint16_t* d_col = reinterpret_cast<const uint16_t*>(W + nc_q4p_qs_bytes(K, N));
++    const int grid = (N + 127) / 128;
++    switch (mc) {
++        case 1: k_q4p_sparse_col_gemv<OutT, 1><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++        case 2: k_q4p_sparse_col_gemv<OutT, 2><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++        case 3: k_q4p_sparse_col_gemv<OutT, 3><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++        case 4: k_q4p_sparse_col_gemv<OutT, 4><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++        case 5: k_q4p_sparse_col_gemv<OutT, 5><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++        case 6: k_q4p_sparse_col_gemv<OutT, 6><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++        case 7: k_q4p_sparse_col_gemv<OutT, 7><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++        default: k_q4p_sparse_col_gemv<OutT, 8><<<grid, 128, 0, stream>>>(A, qs_col, d_col, C, N, K); break;
++    }
++}
++
+ template <typename OutT>
+ static void launch_q4p_gemv(const __nv_bfloat16* A, const uint8_t* W, OutT* C,
+                             int mc, int N, int K, cudaStream_t stream) {
+@@ -2946,10 +3060,14 @@ void nc_kquant_linear(cublasHandle_t handle,
+         }
+         return;
+     }
+-    if (W.qtype == NcQuantType::Q4_P && M <= 16 && (K & 31) == 0) {
++    if (W.qtype == NcQuantType::Q4_P && M <= 16 && ((W.col_major ? (N & 31) : (K & 31)) == 0)) {
+         for (int m = 0; m < M; m += 8) {
+             int mc = (M - m < 8) ? (M - m) : 8;
+-            launch_q4p_gemv<__nv_bfloat16>(A + (size_t)m * K, W.raw, C + (size_t)m * N, mc, N, K, stream);
++            if (W.col_major) {
++                launch_q4p_sparse_col_gemv<__nv_bfloat16>(A + (size_t)m * K, W.raw, C + (size_t)m * N, mc, N, K, stream);
++            } else {
++                launch_q4p_gemv<__nv_bfloat16>(A + (size_t)m * K, W.raw, C + (size_t)m * N, mc, N, K, stream);
++            }
+         }
+         return;
+     }
+@@ -3090,10 +3208,14 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
+         }
+         return;
+     }
+-    if (W.qtype == NcQuantType::Q4_P && M <= 16 && (K & 31) == 0) {
++    if (W.qtype == NcQuantType::Q4_P && M <= 16 && ((W.col_major ? (N & 31) : (K & 31)) == 0)) {
+         for (int m = 0; m < M; m += 8) {
+             int mc = (M - m < 8) ? (M - m) : 8;
+-            launch_q4p_gemv<float>(A + (size_t)m * K, W.raw, C + (size_t)m * N, mc, N, K, stream);
++            if (W.col_major) {
++                launch_q4p_sparse_col_gemv<float>(A + (size_t)m * K, W.raw, C + (size_t)m * N, mc, N, K, stream);
++            } else {
++                launch_q4p_gemv<float>(A + (size_t)m * K, W.raw, C + (size_t)m * N, mc, N, K, stream);
++            }
+         }
+         return;
+     }
+-- 
+2.43.0
+

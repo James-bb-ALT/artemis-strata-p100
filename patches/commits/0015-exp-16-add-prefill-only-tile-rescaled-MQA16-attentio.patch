@@ -1,0 +1,208 @@
+From f13aaa4fd8b2b22f96c6c9a253e20375076b9f99 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 16:49:20 -0300
+Subject: [PATCH 15/17] exp/16: add prefill-only tile-rescaled MQA16 attention
+ (STRATA_NC_MQA_PF_OPT=1|2)
+
+---
+ src/nemochonk/nc_kernels.cu | 176 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 173 insertions(+), 3 deletions(-)
+
+diff --git a/src/nemochonk/nc_kernels.cu b/src/nemochonk/nc_kernels.cu
+index 5e02141..df8073e 100644
+--- a/src/nemochonk/nc_kernels.cu
++++ b/src/nemochonk/nc_kernels.cu
+@@ -3249,6 +3249,164 @@ __global__ void k_mqa_attn_merge(const float* __restrict__ partial_out,
+     }
+ }
+ 
++
++// Prefill-only Tile-Rescaled 16-Warp Shared-KV MQA FlashAttention (T >= 16, n_splits == 1)
++// Rescales online-softmax accumulators ONCE per 16-key tile instead of per-key, uses exp2f (ex2.approx),
++// and cuts __syncthreads() in half (256 -> 128 barriers for topk=2048). Zero impact on T <= 15 decode!
++template <int TILE>
++__global__ void __launch_bounds__(512, 2)
++k_mqa_attn_mqa16_pf(const __nv_bfloat16* __restrict__ q,
++                    const __nv_bfloat16* __restrict__ k_cache,
++                    const __nv_bfloat16* __restrict__ v_cache,
++                    const int32_t* __restrict__ sparse_idx,
++                    int topk,
++                    __nv_bfloat16* __restrict__ direct_out,
++                    int pos_start, int n_heads) {
++    const int n_hg = n_heads >> 4;
++    const int t    = blockIdx.x / n_hg;
++    const int hg   = blockIdx.x % n_hg;
++    const int tid  = threadIdx.x;  // 0..511
++    const int wid  = tid >> 5;     // 0..15 (local Q head)
++    const int lane = tid & 31;     // 0..31 (8 dims/lane)
++    const int h    = hg * 16 + wid;
++    const int th   = t * n_heads + h;
++    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
++
++    __shared__ uint4 s_k[TILE][32];
++    __shared__ uint4 s_v[TILE][32];
++    __shared__ uint8_t s_valid[TILE];
++
++    // Pre-multiply scale by log2(e) so softmax uses single-instruction exp2f!
++    const float scale_log2e = (1.0f / 16.0f) * 1.4426950408889634f;
++    const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + (int64_t)th * 256) + lane);
++    const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
++    const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
++    const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
++    const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
++    const __half2 qh01 = __floats2half2_rn(q01.x * scale_log2e, q01.y * scale_log2e);
++    const __half2 qh23 = __floats2half2_rn(q23.x * scale_log2e, q23.y * scale_log2e);
++    const __half2 qh45 = __floats2half2_rn(q45.x * scale_log2e, q45.y * scale_log2e);
++    const __half2 qh67 = __floats2half2_rn(q67.x * scale_log2e, q67.y * scale_log2e);
++
++    float m_max = -FLT_MAX;
++    float l_sum = 0.0f;
++    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
++
++    const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
++    const int ld_d8 = tid & 31;
++    const int ld_w  = tid >> 5;  // 0..15
++
++    for (int base = 0; base < kv_len; base += TILE) {
++        const int cnt = min(TILE, kv_len - base);
++        if (tid < TILE) {
++            const int vp = (tid < cnt) ? (sp_row ? __ldg(sp_row + base + tid) : (base + tid)) : -1;
++            s_valid[tid] = (vp >= 0) ? 1 : 0;
++        }
++        // Load TILE K and V rows across all 16 warps (each warp loads K+V for ld_w, coalesced 512B/row!)
++        if constexpr (TILE == 16) {
++            if (ld_w < cnt) {
++                const int kv_pos = sp_row ? __ldg(sp_row + base + ld_w) : (base + ld_w);
++                if (kv_pos >= 0) {
++                    const uint4 kb = __ldg(reinterpret_cast<const uint4*>(k_cache + (int64_t)kv_pos * 256) + ld_d8);
++                    const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
++                    const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
++                    const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
++                    const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
++                    __half2* sk_h2 = reinterpret_cast<__half2*>(&s_k[ld_w][ld_d8]);
++                    sk_h2[0] = __floats2half2_rn(k01.x, k01.y);
++                    sk_h2[1] = __floats2half2_rn(k23.x, k23.y);
++                    sk_h2[2] = __floats2half2_rn(k45.x, k45.y);
++                    sk_h2[3] = __floats2half2_rn(k67.x, k67.y);
++                    s_v[ld_w][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_cache + (int64_t)kv_pos * 256) + ld_d8);
++                }
++            }
++        } else {
++            const int is_v_loader = tid >> 8;
++            const int ld_tk       = (tid >> 5) & 7;
++            if (ld_tk < cnt) {
++                const int kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
++                if (kv_pos >= 0) {
++                    if (!is_v_loader) {
++                        const uint4 kb = __ldg(reinterpret_cast<const uint4*>(k_cache + (int64_t)kv_pos * 256) + ld_d8);
++                        const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
++                        const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
++                        const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
++                        const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
++                        __half2* sk_h2 = reinterpret_cast<__half2*>(&s_k[ld_tk][ld_d8]);
++                        sk_h2[0] = __floats2half2_rn(k01.x, k01.y);
++                        sk_h2[1] = __floats2half2_rn(k23.x, k23.y);
++                        sk_h2[2] = __floats2half2_rn(k45.x, k45.y);
++                        sk_h2[3] = __floats2half2_rn(k67.x, k67.y);
++                    } else {
++                        s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_cache + (int64_t)kv_pos * 256) + ld_d8);
++                    }
++                }
++            }
++        }
++        __syncthreads();
++
++        float qk_tile[TILE];
++        float tile_max = m_max;
++        #pragma unroll
++        for (int tk = 0; tk < TILE; ++tk) {
++            if (tk < cnt && s_valid[tk]) {
++                const __half2* kh = reinterpret_cast<const __half2*>(&s_k[tk][lane]);
++                __half2 acc = __hmul2(qh01, kh[0]);
++                acc = __hfma2(qh23, kh[1], acc);
++                acc = __hfma2(qh45, kh[2], acc);
++                acc = __hfma2(qh67, kh[3], acc);
++                float dot = __half2float(__low2half(acc)) + __half2float(__high2half(acc));
++                float qk = warp_reduce_sum(dot);
++                qk_tile[tk] = qk;
++                if (qk > tile_max) tile_max = qk;
++            } else {
++                qk_tile[tk] = -FLT_MAX;
++            }
++        }
++
++        if (tile_max > -FLT_MAX) {
++            if (m_max > -FLT_MAX && tile_max > m_max) {
++                const float alpha = exp2f(m_max - tile_max);
++                a0 *= alpha; a1 *= alpha; a2 *= alpha; a3 *= alpha;
++                a4 *= alpha; a5 *= alpha; a6 *= alpha; a7 *= alpha;
++                l_sum *= alpha;
++            }
++            m_max = tile_max;
++
++            #pragma unroll
++            for (int tk = 0; tk < TILE; ++tk) {
++                if (tk < cnt && s_valid[tk]) {
++                    const float p = exp2f(qk_tile[tk] - m_max);
++                    const uint4 vb = s_v[tk][lane];
++                    const float2 v01 = nc_bf162_to_f32x2_dev(vb.x);
++                    const float2 v23 = nc_bf162_to_f32x2_dev(vb.y);
++                    const float2 v45 = nc_bf162_to_f32x2_dev(vb.z);
++                    const float2 v67 = nc_bf162_to_f32x2_dev(vb.w);
++                    a0 = fmaf(p, v01.x, a0);
++                    a1 = fmaf(p, v01.y, a1);
++                    a2 = fmaf(p, v23.x, a2);
++                    a3 = fmaf(p, v23.y, a3);
++                    a4 = fmaf(p, v45.x, a4);
++                    a5 = fmaf(p, v45.y, a5);
++                    a6 = fmaf(p, v67.x, a6);
++                    a7 = fmaf(p, v67.y, a7);
++                    l_sum += p;
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
++    uint4 ob;
++    ob.x = nc_f32x2_to_bf162_bits(a0 * inv_l, a1 * inv_l);
++    ob.y = nc_f32x2_to_bf162_bits(a2 * inv_l, a3 * inv_l);
++    ob.z = nc_f32x2_to_bf162_bits(a4 * inv_l, a5 * inv_l);
++    ob.w = nc_f32x2_to_bf162_bits(a6 * inv_l, a7 * inv_l);
++    reinterpret_cast<uint4*>(direct_out + (int64_t)th * 256)[lane] = ob;
++}
++
+ void nc_mqa_attention(const __nv_bfloat16* q,
+                       const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                       const int32_t* sparse_idx, int topk,
+@@ -3265,10 +3423,22 @@ void nc_mqa_attention(const __nv_bfloat16* q,
+         else if (T <= 4 && max_kv >= 256) n_splits = 16;
+         else if (T <= 6 && max_kv >= 256) n_splits = 8;
+         else if (T <= 16 && max_kv >= 512) n_splits = 4;
++        static const int mqa_pf_opt = [] {
++            const char* v = std::getenv("STRATA_NC_MQA_PF_OPT");
++            return v ? std::atoi(v) : 0;
++        }();
+         dim3 grid(T * (n_heads >> 4), n_splits);
+-        k_mqa_attn_mqa16<<<grid, 512, 0, stream>>>(
+-            q, k_cache, v_cache, sparse_idx, topk,
+-            out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
++        if (mqa_pf_opt == 1 && T >= 16 && n_splits == 1) {
++            k_mqa_attn_mqa16_pf<8><<<grid, 512, 0, stream>>>(
++                q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
++        } else if (mqa_pf_opt == 2 && T >= 16 && n_splits == 1) {
++            k_mqa_attn_mqa16_pf<16><<<grid, 512, 0, stream>>>(
++                q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
++        } else {
++            k_mqa_attn_mqa16<<<grid, 512, 0, stream>>>(
++                q, k_cache, v_cache, sparse_idx, topk,
++                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
++        }
+         if (n_splits > 1) {
+             const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);
+             k_mqa_attn_merge<<<T * n_heads, 256, 0, stream>>>(
+-- 
+2.43.0
+

@@ -1,0 +1,119 @@
+From 0abd761e28af31db7760c4d6acce289cafa52541 Mon Sep 17 00:00:00 2001
+From: m5n-opt <m5n-opt@local>
+Date: Wed, 30 Dec 2026 13:56:49 -0300
+Subject: [PATCH 13/17] exp/14: add persistent-grid F16 k_f16_mvTg for router
+ m.gate (STRATA_NC_F16_PERSISTENT=N)
+
+---
+ src/nemochonk/nc_kquant_kernels.cu | 92 ++++++++++++++++++++++++++++++
+ 1 file changed, 92 insertions(+)
+
+diff --git a/src/nemochonk/nc_kquant_kernels.cu b/src/nemochonk/nc_kquant_kernels.cu
+index 55234c7..98299a9 100644
+--- a/src/nemochonk/nc_kquant_kernels.cu
++++ b/src/nemochonk/nc_kquant_kernels.cu
+@@ -1308,9 +1308,101 @@ k_f16_gemv_vec_t(const __nv_bfloat16* __restrict__ A,
+     }
+ }
+ 
++// Persistent shared-memory x F16 GEMV (targets router m.gate [512, 3072] F16 -> STRATA_NC_F16_PERSISTENT=N)
++template <typename OutT, int MC, int RPW>
++__global__ void __launch_bounds__(256, 2)
++k_f16_mvTg(const __nv_bfloat16* __restrict__ A,
++           const __half* __restrict__ W,
++           OutT* __restrict__ C, int N, int K) {
++    extern __shared__ float xs[];
++    float4* xs4 = reinterpret_cast<float4*>(xs);
++    const int lane = threadIdx.x & 31;
++    const int nc8  = K >> 3;
++    const int nc4  = K >> 2;
++    for (int j = threadIdx.x; j < nc4; j += blockDim.x) {
++        #pragma unroll
++        for (int m = 0; m < MC; ++m) {
++            const uint2 av = __ldg(reinterpret_cast<const uint2*>(A + (int64_t)m * K + (j << 2)));
++            const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
++            xs4[(size_t)m * nc4 + j] = make_float4(kq_bf16_to_f32(ab[0]), kq_bf16_to_f32(ab[1]),
++                                                   kq_bf16_to_f32(ab[2]), kq_bf16_to_f32(ab[3]));
++        }
++    }
++    __syncthreads();
++    const int n_warps = blockDim.x >> 5;
++    for (int g = threadIdx.x >> 5; ; g += n_warps) {
++        const int r0 = (g * gridDim.x + blockIdx.x) * RPW;
++        if (r0 >= N) return;
++        float acc[RPW][MC];
++        #pragma unroll
++        for (int r = 0; r < RPW; ++r)
++            #pragma unroll
++            for (int m = 0; m < MC; ++m) acc[r][m] = 0.0f;
++        for (int c = lane; c < nc8; c += 32) {
++            uint4 wv[RPW];
++            #pragma unroll
++            for (int r = 0; r < RPW; ++r) {
++                wv[r] = (r0 + r < N)
++                    ? __ldg(reinterpret_cast<const uint4*>(W + (size_t)(r0 + r) * K) + c)
++                    : make_uint4(0u, 0u, 0u, 0u);
++            }
++            #pragma unroll
++            for (int m = 0; m < MC; ++m) {
++                const float4 x0 = xs4[(size_t)m * nc4 + c * 2 + 0];
++                const float4 x1 = xs4[(size_t)m * nc4 + c * 2 + 1];
++                #pragma unroll
++                for (int r = 0; r < RPW; ++r) {
++                    const __half2* wh = reinterpret_cast<const __half2*>(&wv[r]);
++                    const float2 w0 = __half22float2(wh[0]);
++                    const float2 w1 = __half22float2(wh[1]);
++                    const float2 w2 = __half22float2(wh[2]);
++                    const float2 w3 = __half22float2(wh[3]);
++                    float s = acc[r][m];
++                    s = fmaf(w0.x, x0.x, s); s = fmaf(w0.y, x0.y, s);
++                    s = fmaf(w1.x, x0.z, s); s = fmaf(w1.y, x0.w, s);
++                    s = fmaf(w2.x, x1.x, s); s = fmaf(w2.y, x1.y, s);
++                    s = fmaf(w3.x, x1.z, s); s = fmaf(w3.y, x1.w, s);
++                    acc[r][m] = s;
++                }
++            }
++        }
++        #pragma unroll
++        for (int r = 0; r < RPW; ++r) {
++            const int row = r0 + r;
++            #pragma unroll
++            for (int m = 0; m < MC; ++m) {
++                float v = acc[r][m];
++                #pragma unroll
++                for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
++                if (lane == 0 && row < N) {
++                    if constexpr (sizeof(OutT) == 4) C[(int64_t)m * N + row] = v;
++                    else C[(int64_t)m * N + row] = kq_f32_to_bf16(v);
++                }
++            }
++        }
++    }
++}
++
+ template <typename OutT>
+ static void launch_f16_gemv_vec(const __nv_bfloat16* A, const __half* W, OutT* C,
+                                 int mc, int N, int K, cudaStream_t stream) {
++    static const int f16_pers = [] {
++        const char* v = std::getenv("STRATA_NC_F16_PERSISTENT");
++        return v ? std::atoi(v) : 0;
++    }();
++    if (f16_pers > 0 && mc <= 4 && (K & 7) == 0) {
++        const size_t sh_bytes = (size_t)mc * (size_t)K * sizeof(float);
++        if (sh_bytes <= 48u * 1024u) {
++            const int max_grid = (N + 15) / 16;
++            const int grid = (max_grid < 56 * f16_pers) ? max_grid : (56 * f16_pers);
++            switch (mc) {
++                case 1: k_f16_mvTg<OutT, 1, 2><<<grid, 256, sh_bytes, stream>>>(A, W, C, N, K); return;
++                case 2: k_f16_mvTg<OutT, 2, 2><<<grid, 256, sh_bytes, stream>>>(A, W, C, N, K); return;
++                case 3: k_f16_mvTg<OutT, 3, 2><<<grid, 256, sh_bytes, stream>>>(A, W, C, N, K); return;
++                default: k_f16_mvTg<OutT, 4, 2><<<grid, 256, sh_bytes, stream>>>(A, W, C, N, K); return;
++            }
++        }
++    }
+     const int grid = (N + 7) / 8;
+     switch (mc) {
+         case 1: k_f16_gemv_vec_t<OutT, 1, 2><<<grid, 128, 0, stream>>>(A, W, C, N, K); break;
+-- 
+2.43.0
+
